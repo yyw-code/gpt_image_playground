@@ -36,6 +36,21 @@ function renderFields() {
 }
 
 describe('当前配置的模型查询状态', () => {
+  it('Grok 显示图片查询和手填入口，忽略遗留 Responses 模式；切回 GPT 恢复文本与工具', async () => {
+    fetchMock.mockResolvedValue({ text: ['grok-4'], image: ['grok-imagine-image'], unknown: [] })
+    const p = renderFields()
+    p.render({ ...profile, provider: 'grok' })
+    await act(async () => p.container.querySelector('button')!.click())
+    expect(p.container.textContent).toContain('已获取 1 个图片模型')
+    expect(p.container.textContent).not.toContain('图像工具模型')
+    act(() => p.container.querySelector<HTMLButtonElement>('[aria-label="选择图片模型 ID"]')!.click())
+    expect(p.container.querySelector('[role="listbox"]')!.textContent).toContain('grok-imagine-image')
+    expect(p.container.querySelector('[role="listbox"]')!.textContent).not.toContain('grok-4')
+    expect(p.container.querySelector<HTMLInputElement>('input[type="text"]')!.value).toBe('saved-model')
+    p.render(profile)
+    expect(p.container.textContent).toContain('文本模型 ID')
+    expect(p.container.textContent).toContain('图像工具模型')
+  })
   it('仅在点击时查询，文本与图像工具候选独立，成功不覆盖保存值', async () => {
     fetchMock.mockResolvedValue({ text: ['text-discovered'], image: ['image-discovered'], unknown: [] })
     const p = renderFields()

@@ -26,6 +26,12 @@ afterEach(() => {
 })
 
 describe('个人 Key 模型查询', () => {
+  it('Grok 沿用鉴权模型查询，按图片用途分类，不产生生成请求', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 'grok-imagine-image' }, { id: 'grok-imagine-image-pro' }, { id: 'grok-4' }] })))
+    await expect(fetchApiModels({ ...profile, provider: 'grok' })).resolves.toEqual({ image: ['grok-imagine-image', 'grok-imagine-image-pro'], text: ['grok-4'], unknown: [] })
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('GET')
+  })
   it('只通过鉴权 GET 获取模型，去重清洗 ID，不传登录信息或发送生成请求', async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: [{ id: ' text-a ' }, { id: 'image-b' }, { id: 'text-a' }, null, { id: 12 }, { id: ' ' }] })))
     await expect(fetchApiModels(profile)).resolves.toEqual({ text: [], image: [], unknown: ['text-a', 'image-b'] })

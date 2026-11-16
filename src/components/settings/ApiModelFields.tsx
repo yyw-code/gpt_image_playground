@@ -24,10 +24,11 @@ export default function ApiModelFields({ profile, locked, customProviderName, pu
   const [result, setResult] = useState<{ connection: object; models: ApiModelCatalog; status: 'loading' | 'ready' | 'error'; error?: string } | null>(null)
   const current = result?.connection === connection ? result : null
   const mode = profile.apiMode ?? DEFAULT_SETTINGS.apiMode
-  const text = mode === 'responses' || purpose === 'text'
+  const text = profile.provider !== 'grok' && (mode === 'responses' || purpose === 'text')
   const models = current?.models[text ? 'text' : 'image'] ?? []
   const imageModels = current?.models.image ?? []
   const openai = profile.provider === 'openai'
+  const supportsModelQuery = openai || profile.provider === 'grok'
 
   useEffect(() => () => request.current?.abort(), [connection])
 
@@ -49,7 +50,7 @@ export default function ApiModelFields({ profile, locked, customProviderName, pu
 
   return (
     <>
-      {openai && (
+      {supportsModelQuery && (
         <div>
           <button
             type="button"
@@ -72,13 +73,13 @@ export default function ApiModelFields({ profile, locked, customProviderName, pu
         </div>
       )}
       <div>
-        {openai ? (
+        {supportsModelQuery ? (
           <ModelPicker
             key={`model-${profile.id}`}
             label={text ? '文本模型 ID' : '图片模型 ID'}
             value={profile.model}
             models={models}
-            placeholder={mode === 'responses' ? DEFAULT_RESPONSES_MODEL : DEFAULT_IMAGES_MODEL}
+            placeholder={profile.provider === 'grok' ? 'grok-imagine-image' : mode === 'responses' ? DEFAULT_RESPONSES_MODEL : DEFAULT_IMAGES_MODEL}
             disabled={locked}
             multiple
             onChange={(model) => onChange({ model })}
@@ -105,6 +106,8 @@ export default function ApiModelFields({ profile, locked, customProviderName, pu
               <code className="rounded bg-gray-100 px-1 py-0.5 dark:bg-white/[0.06]">openai/gpt-image-2.5/sunburst</code>{' '}
               <code className="rounded bg-gray-100 px-1 py-0.5 dark:bg-white/[0.06]">openai/gpt-image-2.5/flare</code>。
             </>
+          ) : profile.provider === 'grok' ? (
+            <>使用 Grok 图片模型；模型列表可见不代表当前通道支持所有参数。</>
           ) : customProviderName ? (
             <>当前使用 <code className="rounded bg-gray-100 px-1 py-0.5 dark:bg-white/[0.06]">{customProviderName}</code>。</>
           ) : mode === 'responses' ? (

@@ -24,7 +24,7 @@ export function getApiModelPurpose(model: { id: string; type?: unknown }): keyof
 export async function fetchApiModels(profile: ApiProfile, signal?: AbortSignal): Promise<ApiModelCatalog> {
   const siteError = getSiteProfileError(profile)
   if (siteError) throw new Error(siteError)
-  if (profile.provider !== 'openai') throw new Error('当前供应商不支持此模型查询')
+  if (profile.provider !== 'openai' && profile.provider !== 'grok') throw new Error('当前供应商不支持此模型查询')
   if (!profile.apiKey.trim()) throw new Error('请先填写个人 API Key')
   if (signal?.aborted) throw new DOMException('模型查询已取消', 'AbortError')
 
