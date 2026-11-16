@@ -384,6 +384,13 @@ export interface TaskRecord {
   agentToolAction?: 'generate' | 'edit' | 'auto' | string
 }
 
+/** 画廊整理信息；只引用任务，不复制或改写任务与图片。 */
+export interface GalleryGroup {
+  id: string
+  name: string
+  taskIds: string[]
+}
+
 export interface FavoriteCollection {
   id: string
   name: string
@@ -590,6 +597,7 @@ export interface ExportData {
   /** 旧备份可能没有 Agent 专用配置，由导入归一化入口迁移。 */
   settings?: Omit<AppSettings, 'customProviders' | 'agentProfiles'> & { customProviders?: CustomProviderDefinition[]; agentProfiles?: ApiProfile[] }
   tasks?: TaskRecord[]
+  galleryGroups?: GalleryGroup[]
   favoriteCollections?: FavoriteCollection[]
   defaultFavoriteCollectionId?: string | null
   agentConversations?: AgentConversation[]

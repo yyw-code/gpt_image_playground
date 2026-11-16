@@ -145,6 +145,7 @@ import { callAgentResponsesApi, callBatchImageSingle } from './lib/agentApi'
 import { getFalQueuedImageResult } from './lib/falAiImageApi'
 import { removeKeyedBackgroundFromDataUrl } from './lib/transparentImage'
 import { clearData, clearFailedTasks, deleteFavoriteCollection, editOutputs, getErrorToastMessage, getPersistedState, getTaskApiProfile, importData, initStore, openImageRegeneration, submitImageRegeneration, regenerateAgentAssistantMessage, removeMultipleTasks, removeTask, restoreExplicitPresetConfig, retryTask, reuseConfig, stopAgentResponse, stopBatchPrompts, submitAgentMessage, submitTask, taskMatchesFilterStatus, taskMatchesSearchQuery, useStore } from './store'
+import { createGalleryGroup, deleteGalleryGroup, moveTasksToGalleryGroup, renameGalleryGroup } from './store'
 
 const commitTaskDeletionImplementation = vi.mocked(commitTaskDeletion).getMockImplementation()!
 const deleteDbImageImplementation = vi.mocked(deleteDbImage).getMockImplementation()!
@@ -153,6 +154,68 @@ const callBatchImageSingleImplementation = vi.mocked(callBatchImageSingle).getMo
 
 const imageA = { id: 'image-a', dataUrl: 'data:image/png;base64,a' }
 const imageB = { id: 'image-b', dataUrl: 'data:image/png;base64,b' }
+
+describe('画廊分组与原数据保留', () => {
+  beforeEach(async () => {
+    await clearTasks()
+    await clearImages()
+    await clearAgentConversations()
+    const original = task({ id: 'group-old', outputImages: [imageA.id, imageB.id], isFavorite: true, favoriteCollectionIds: ['keep-favorite'] })
+    await putDbTask(original)
+    await putImage({ ...imageA, source: 'generated', createdAt: 1 })
+    await putImage({ ...imageB, source: 'generated', createdAt: 1 })
+    useStore.setState({ galleryGroups: [], activeGalleryGroupId: null, galleryGroupDialog: null, tasks: [original], selectedTaskIds: [], agentConversations: [], showToast: vi.fn(), batchProgress: null })
+    vi.mocked(putDbTask).mockClear()
+    vi.mocked(deleteDbImage).mockClear()
+  })
+
+  it('创建、改名、单任务/批量移动与删除分组均不重写任务或原图', async () => {
+    const original = useStore.getState().tasks
+    const first = createGalleryGroup(' 产品 ')
+    const second = createGalleryGroup('灵感')
+    renameGalleryGroup(first, '作品')
+    moveTasksToGalleryGroup(['group-old', 'missing', 'group-old'], first)
+    expect(useStore.getState().galleryGroups[0].taskIds).toEqual(['group-old'])
+    moveTasksToGalleryGroup(['group-old'], second)
+    expect(useStore.getState().galleryGroups[0].taskIds).toEqual([])
+    useStore.getState().setActiveGalleryGroupId(second)
+    deleteGalleryGroup(second)
+    expect(useStore.getState().activeGalleryGroupId).toBe('__ungrouped__')
+    expect(useStore.getState().tasks).toBe(original)
+    expect(await getAllTasks()).toEqual(original)
+    expect(await getImage(imageA.id)).toMatchObject(imageA)
+    expect(await getImage(imageB.id)).toMatchObject(imageB)
+    expect(putDbTask).not.toHaveBeenCalled()
+    expect(deleteDbImage).not.toHaveBeenCalled()
+  })
+
+  it('空名、重名、超长及失效目标拒绝保存；切组清空上组选择', () => {
+    const id = createGalleryGroup('产品')
+    for (const name of ['', '   ', '产品', 'a'.repeat(61)]) expect(() => createGalleryGroup(name)).toThrow()
+    expect(() => moveTasksToGalleryGroup(['group-old'], 'missing')).toThrow('不存在')
+    expect(() => renameGalleryGroup('missing', '新名称')).toThrow('不存在')
+    expect(useStore.getState().galleryGroups).toHaveLength(1)
+    useStore.setState({ selectedTaskIds: ['group-old'] })
+    useStore.getState().setActiveGalleryGroupId(id)
+    expect(useStore.getState().selectedTaskIds).toEqual([])
+  })
+
+  it('导入旧备份保留原分组；导入新备份解决分组冲突并保留原图片', async () => {
+    const id = createGalleryGroup('本地作品')
+    moveTasksToGalleryGroup(['group-old'], id)
+    expect(await importData(importFile({ version: 3, exportedAt: '2026-11-16', tasks: [] }), { importTasks: true, importConfig: false })).toBe(true)
+    expect(useStore.getState().galleryGroups[0].taskIds).toEqual(['group-old'])
+    const imported = task({ id: 'group-imported', outputImages: [imageB.id] })
+    expect(await importData(importFile({ version: 3, exportedAt: '2026-11-16', tasks: [imported], galleryGroups: [{ id, name: '外部作品', taskIds: ['group-old', imported.id] }] }), { importTasks: true, importConfig: false })).toBe(true)
+    expect(useStore.getState().galleryGroups).toEqual([
+      { id, name: '本地作品', taskIds: ['group-old'] },
+      { id: expect.any(String), name: '外部作品', taskIds: [imported.id] },
+    ])
+    expect(useStore.getState().galleryGroups[1].id).not.toBe(id)
+    expect(await getImage(imageA.id)).toMatchObject(imageA)
+    expect(await getImage(imageB.id)).toMatchObject(imageB)
+  })
+})
 
 describe('独立图片重生成', () => {
   beforeEach(async () => {

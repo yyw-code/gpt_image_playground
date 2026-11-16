@@ -12,6 +12,7 @@ import { useAutoUpdateCheck } from './hooks/useReleaseUpdates'
 import { useSaveLocationPrompt } from './hooks/useSaveLocationPrompt'
 import Header from './components/Header'
 import SearchBar from './components/SearchBar'
+import { GalleryGroupBar, GalleryGroupModal } from './components/GalleryGroups'
 import TaskGrid from './components/TaskGrid'
 import AgentWorkspace from './components/AgentWorkspace'
 import InputBar from './components/InputBar'
@@ -208,6 +209,7 @@ export default function App() {
           <main data-home-main data-drag-select-surface className="pb-48">
             <div className="safe-area-x max-w-7xl mx-auto">
               <SearchBar />
+              <GalleryGroupBar />
               {filterFavorite && !activeFavoriteCollectionId ? <FavoriteCollectionsView /> : <TaskGrid />}
             </div>
           </main>
@@ -225,6 +227,7 @@ export default function App() {
       {!IS_SITE_MODE && <AnnouncementModal ready={startupImportDone} />}
       <FavoriteCollectionPickerModal />
       <ManageCollectionsModal />
+      <GalleryGroupModal />
       <Toast />
       <DbBlockedNotice />
       <MaskEditorModal />

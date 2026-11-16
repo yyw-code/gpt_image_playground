@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react'
 
 import type { TaskRecord } from '../../types'
-import { openImageRegeneration } from '../../store'
+import { openImageRegeneration, useStore } from '../../store'
 import { getImageRegenerationTargets } from '../../lib/imageRegeneration'
 import { useTooltip } from '../../hooks/useTooltip'
 import ViewportTooltip from '../ViewportTooltip'
 
+/** 批量操作保持单行，窄屏通过操作栏横向滚动访问，避免中文被挤成竖排。 */
 function BatchActionButton({
   tooltip,
   className,
@@ -20,14 +21,14 @@ function BatchActionButton({
   const tooltipState = useTooltip()
 
   return (
-    <span className="relative inline-flex" {...tooltipState.handlers}>
+    <span className="relative inline-flex shrink-0" {...tooltipState.handlers}>
       <button
         type="button"
         onClick={() => {
           tooltipState.dismiss()
           void onClick()
         }}
-        className={className}
+        className={`${className} whitespace-nowrap`}
         aria-label={tooltip}
       >
         {children}
@@ -39,7 +40,7 @@ function BatchActionButton({
   )
 }
 
-/** 展示任务或收藏夹批量操作；重生成只选择成功图片，不改动底部草稿。 */
+/** 展示任务或收藏夹批量操作；分组按已选任务移动，重生成只选择成功图片。 */
 export default function InputBatchBars({
   showFavoriteCollectionBatchBar,
   showTaskBatchBar,
@@ -73,10 +74,11 @@ export default function InputBatchBars({
   onDownloadSelected: () => void | Promise<void>
   onDeleteSelected: () => void
 }) {
+  const setGalleryGroupDialog = useStore((s) => s.setGalleryGroupDialog)
   if (showFavoriteCollectionBatchBar) {
     return (
       <div className="flex justify-center mb-3">
-        <div className="bg-white/90 dark:bg-gray-800/90 backdrop-blur shadow-[0_8px_30px_rgb(0,0,0,0.12)] dark:shadow-lg rounded-full flex items-center p-1 border border-gray-200/50 dark:border-white/10 pointer-events-auto">
+        <div className="bg-white/90 dark:bg-gray-800/90 backdrop-blur shadow-[0_8px_30px_rgb(0,0,0,0.12)] dark:shadow-lg max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden rounded-full flex items-center p-1 border border-gray-200/50 dark:border-white/10 pointer-events-auto">
           <BatchActionButton
             onClick={clearFavoriteCollectionSelection}
             className="p-2 text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white transition-colors"
@@ -136,7 +138,7 @@ export default function InputBatchBars({
 
   return (
     <div className="flex justify-center mb-3">
-      <div className="bg-white/90 dark:bg-gray-800/90 backdrop-blur shadow-[0_8px_30px_rgb(0,0,0,0.12)] dark:shadow-lg rounded-full flex items-center p-1 border border-gray-200/50 dark:border-white/10 pointer-events-auto">
+      <div className="bg-white/90 dark:bg-gray-800/90 backdrop-blur shadow-[0_8px_30px_rgb(0,0,0,0.12)] dark:shadow-lg max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden rounded-full flex items-center p-1 border border-gray-200/50 dark:border-white/10 pointer-events-auto">
         <BatchActionButton
           onClick={clearSelection}
           className="p-2 text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white transition-colors"
@@ -169,6 +171,7 @@ export default function InputBatchBars({
         </BatchActionButton>
         <div className="w-px h-5 bg-gray-200 dark:bg-white/20 mx-1"></div>
         <BatchActionButton onClick={() => openImageRegeneration(getImageRegenerationTargets(tasks.filter((task) => selectedTaskIds.includes(task.id))))} className="px-3 py-2 text-sm text-blue-500" tooltip="批量重新生成">重新生成</BatchActionButton>
+        <BatchActionButton onClick={() => setGalleryGroupDialog({ mode: 'move', taskIds: selectedTaskIds })} className="shrink-0 whitespace-nowrap px-2 py-2 text-xs text-blue-500 sm:text-sm" tooltip="移动到分组">移动到分组</BatchActionButton>
         <BatchActionButton
           onClick={onToggleFavorite}
           className="p-2 text-yellow-500 dark:text-yellow-400 hover:text-yellow-600 dark:hover:text-yellow-300 transition-colors"

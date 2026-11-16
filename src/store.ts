@@ -20,6 +20,7 @@ import type {
   SketchBoardRequest,
   TaskRecord,
   FavoriteCollection,
+  GalleryGroup,
   ResponsesOutputItem,
   StoredImage,
   StoredImageThumbnail,
@@ -87,6 +88,7 @@ import { pickSaveDir, saveFile, saveFileToDir, type SaveOptions } from './lib/sa
 import { endDataProgress, setDataProgressCancelable, startDataProgress, updateDataProgress } from './lib/dataProgress'
 import { throwIfAborted } from './lib/serverSentEvents'
 import { tauriStorage } from './lib/tauriStorage'
+import { mergeGalleryGroups, moveGalleryGroupTasks, UNGROUPED_GALLERY_ID } from './lib/galleryGroups'
 
 const FAL_RECOVERY_POLL_MS = 10_000
 const CUSTOM_RECOVERY_POLL_MS = 10_000
@@ -282,6 +284,7 @@ function getPersistableAgentConversation(conversation: AgentConversation): Agent
   return getPersistableAgentConversations([conversation])[0]!
 }
 
+/** 合并历史设置与分组，重载时重置弹窗和当前筛选，不替换数据库中的任务。 */
 function mergePersistedState(persistedState: unknown, currentState: AppState): AppState {
   const plan = normalizePersistedState(persistedState, currentState)
   if (!plan) return currentState
@@ -291,6 +294,8 @@ function mergePersistedState(persistedState: unknown, currentState: AppState): A
     ...plan.state,
     activeFavoriteCollectionId: null,
     favoritePickerTaskIds: null,
+    activeGalleryGroupId: null,
+    galleryGroupDialog: null,
   }
 }
 
@@ -386,6 +391,11 @@ interface AppState {
 
   // 任务列表
   tasks: TaskRecord[]
+  galleryGroups: GalleryGroup[]
+  activeGalleryGroupId: string | null
+  setActiveGalleryGroupId: (id: string | null) => void
+  galleryGroupDialog: { mode: 'manage' } | { mode: 'move'; taskIds: string[] } | null
+  setGalleryGroupDialog: (dialog: AppState['galleryGroupDialog']) => void
   setTasks: (t: TaskRecord[]) => void
   favoriteCollections: FavoriteCollection[]
   setFavoriteCollections: (collections: FavoriteCollection[]) => void
@@ -922,6 +932,16 @@ export const useStore = create<AppState>()(
 
       // Tasks
       tasks: [],
+      galleryGroups: [],
+      activeGalleryGroupId: null,
+      /** 切换整理范围时清空选择，防止批量操作落到上一组。 */
+      setActiveGalleryGroupId: (activeGalleryGroupId) => set({ activeGalleryGroupId, selectedTaskIds: [] }),
+      galleryGroupDialog: null,
+      /** 打开单任务/批量整理窗口，关闭时保留当前筛选。 */
+      setGalleryGroupDialog: (galleryGroupDialog) => {
+        if (galleryGroupDialog) dismissAllTooltips()
+        set({ galleryGroupDialog })
+      },
       setTasks: (tasks) => set(() => ({
         tasks,
         ...(countSuccessfulOutputImages(tasks) <= SUPPORT_PROMPT_IMAGE_THRESHOLD
@@ -1127,6 +1147,57 @@ useStore.subscribe((state) => {
 })
 
 // ===== Actions =====
+
+/** 保存整理信息；浏览器写入失败时恢复内存归属并向界面报错，不触碰任务或原图。 */
+function saveGalleryGroups(galleryGroups: GalleryGroup[]) {
+  const previous = useStore.getState().galleryGroups
+  try {
+    useStore.setState({ galleryGroups })
+  } catch (err) {
+    // Zustand 在持久化前先更新内存；即使第二次持久化仍失败，内存也已恢复。
+    try { useStore.setState({ galleryGroups: previous }) } catch { /* 内存已恢复，继续向调用方报告保存失败 */ }
+    console.warn('保存画廊分组失败：', err)
+    throw new Error('分组保存失败，请检查本地存储空间后重试')
+  }
+}
+
+/** 校验用户填写的分组名，拒绝空名、超长及重名，不影响已有分组。 */
+function validateGalleryGroupName(name: string, exceptId?: string) {
+  const normalized = name.trim()
+  if (!normalized || normalized.length > 60) throw new Error('分组名称请填写 1～60 个字符')
+  if (useStore.getState().galleryGroups.some((group) => group.id !== exceptId && group.name === normalized)) throw new Error('已存在同名分组')
+  return normalized
+}
+
+/** 新建空分组，返回稳定 ID；不会自动移动历史任务。 */
+export function createGalleryGroup(name: string) {
+  const group = { id: genId(), name: validateGalleryGroupName(name), taskIds: [] }
+  saveGalleryGroups([...useStore.getState().galleryGroups, group])
+  return group.id
+}
+
+/** 修改分组名称，任务归属和图片保持原样。 */
+export function renameGalleryGroup(id: string, name: string) {
+  const groups = useStore.getState().galleryGroups
+  if (!groups.some((group) => group.id === id)) throw new Error('分组不存在')
+  const normalized = validateGalleryGroupName(name, id)
+  saveGalleryGroups(groups.map((group) => group.id === id ? { ...group, name: normalized } : group))
+}
+
+/** 删除分组只移除整理信息，原任务自动显示在未分组，不调用图片删除入口。 */
+export function deleteGalleryGroup(id: string) {
+  const state = useStore.getState()
+  saveGalleryGroups(state.galleryGroups.filter((group) => group.id !== id))
+  if (state.activeGalleryGroupId === id) state.setActiveGalleryGroupId(UNGROUPED_GALLERY_ID)
+}
+
+/** 将仍存在的任务移入一个分组；null 表示移回未分组，保存成功后取消选择。 */
+export function moveTasksToGalleryGroup(taskIds: string[], targetId: string | null) {
+  const state = useStore.getState()
+  const existing = new Set(state.tasks.map((task) => task.id))
+  saveGalleryGroups(moveGalleryGroupTasks(state.galleryGroups, taskIds.filter((id) => existing.has(id)), targetId))
+  state.clearSelection()
+}
 
 let uid = 0
 function genId(): string {
@@ -4710,6 +4781,7 @@ async function deleteAgentAssistantMessageAndTasks(conversationId: string, messa
 
 type TaskDeletionStateUpdater = (state: AppState, taskIds: Set<string>) => Partial<AppState> | null
 
+/** 删除指定任务及既有资源引用，同时清理对应分组归属，不影响其他分组内容。 */
 async function removeTasks(taskIds: string[], updateState?: TaskDeletionStateUpdater) {
   const toDelete = new Set(taskIds)
   let deletedTasks: TaskRecord[] = []
@@ -4723,6 +4795,7 @@ async function removeTasks(taskIds: string[], updateState?: TaskDeletionStateUpd
     }
     return {
       tasks: state.tasks.filter((task) => !toDelete.has(task.id)),
+      galleryGroups: state.galleryGroups.map((group) => ({ ...group, taskIds: group.taskIds.filter((id) => !toDelete.has(id)) })),
       selectedTaskIds: state.selectedTaskIds.filter((id) => !toDelete.has(id)),
       streamPreviews,
       streamPreviewSlots,
@@ -4816,7 +4889,7 @@ export interface ClearOptions {
   clearTasks?: boolean
 }
 
-/** 按所选范围清空本地数据；清空任务先使执行失效并取消等待请求，清空配置恢复两套默认参数。 */
+/** 按用户选项清空数据；仅清配置时保留分组，清任务时同时移除归属。 */
 export async function clearData(options: ClearOptions = { clearConfig: true, clearTasks: true }) {
   const { setTasks, clearInputImages, clearMaskDraft, setSettings, showToast } = useStore.getState()
   // 清空后剩余的批量提示词已没有对应的任务、配置或图片，直接结束批量
@@ -4828,6 +4901,9 @@ export async function clearData(options: ClearOptions = { clearConfig: true, cle
     setTasks([])
     useStore.setState({
       agentConversations: [],
+      galleryGroups: [],
+      activeGalleryGroupId: null,
+      galleryGroupDialog: null,
       activeAgentConversationId: null,
       supportPromptOpen: false,
       supportPromptSkippedForImportedData: false,
@@ -4927,7 +5003,7 @@ export interface ExportOptions {
   exportTasks?: boolean
 }
 
-/** 导出数据为 ZIP */
+/** 通过现有分卷备份导出配置、任务、原图及分组信息。 */
 export async function exportData(options: ExportOptions = { exportConfig: true, exportTasks: true }) {
   // 导出全程可取消：网页版放弃后续下载，客户端丢弃正在写入的临时文件
   const signal = startDataProgress('export', true)
@@ -4945,6 +5021,7 @@ export async function exportData(options: ExportOptions = { exportConfig: true, 
       settings,
       tasks,
       imageTasks: tasks,
+      galleryGroups: state.galleryGroups,
       favoriteCollections,
       defaultFavoriteCollectionId,
       agentConversations: options.exportTasks ? getPersistableAgentConversations(agentConversations) : [],
@@ -5041,7 +5118,7 @@ export async function restoreExplicitPresetConfig(ids: { providerIds: string[], 
   return true
 }
 
-/** 导入 ZIP 的配置、任务和图片；同步冲突配置及旧 Grok 的任务引用，沿用现有取消及持久化流程。 */
+/** 导入现有格式备份并合并分组；同任务 ID 沿用既有导入写入语义，已有分组归属优先。 */
 export async function importData(input: File | File[], options: ImportOptions = { importConfig: true, importTasks: true }): Promise<boolean> {
   // 只允许在解析备份阶段取消；开始写入后取消会留下半份数据
   const signal = startDataProgress('import', true)
@@ -5101,7 +5178,7 @@ export async function importData(input: File | File[], options: ImportOptions = 
       })
     })
     const importedAgentConversations = selected.flatMap((part) => part.manifest.agentConversations ?? [])
-    const hasTaskData = selected.some((part) => part.manifest.tasks != null || part.manifest.imageFiles != null)
+    const hasTaskData = selected.some((part) => part.manifest.tasks != null || part.manifest.imageFiles != null || part.manifest.galleryGroups != null)
 
     // 先关闭取消再检查，确保点了取消就不会进入写入阶段
     setDataProgressCancelable(false)
@@ -5170,7 +5247,9 @@ export async function importData(input: File | File[], options: ImportOptions = 
         ? resolveDefaultFavoriteCollectionId(favoriteCollections, importedDefaultFavoriteCollectionId)
         : state.defaultFavoriteCollectionId
       const normalizedFavorites = normalizeLoadedFavoriteState(tasks, favoriteCollections, defaultFavoriteCollectionId)
+      const galleryGroups = mergeGalleryGroups(state.galleryGroups, selected.flatMap((part) => part.manifest.galleryGroups ?? []), new Set(tasks.map((task) => task.id)), genId)
       useStore.setState({
+        galleryGroups,
         tasks: normalizedFavorites.tasks,
         favoriteCollections: normalizedFavorites.collections,
         defaultFavoriteCollectionId: normalizedFavorites.defaultFavoriteCollectionId,

@@ -10,7 +10,7 @@ import { DEFAULT_FAL_MODEL, DEFAULT_IMAGES_MODEL } from '../lib/apiProfiles'
 import { isAgentTaskPromptPending } from '../lib/taskPromptDisplay'
 import { getTaskPromptText } from '../lib/promptImageMentions'
 import { getTaskGenerationLabel } from '../lib/taskProgress'
-import { CodeIcon, TransparentBgIcon } from './icons'
+import { CodeIcon, TransparentBgIcon, CollectionManageIcon } from './icons'
 import ViewportTooltip from './ViewportTooltip'
 
 interface Props {
@@ -18,6 +18,7 @@ interface Props {
   onReuse: () => void
   onEditOutputs: () => void
   onDelete: () => void
+  onMoveToGroup?: () => void
   onClick: (e: React.MouseEvent | React.TouchEvent) => void
   isSelected?: boolean
   disableSwipe?: boolean
@@ -62,12 +63,13 @@ function TaskActionButton({
   )
 }
 
-/** 展示任务状态与参数摘要；有独立目标比例时展示该比例，逐图差异仍由原图尺寸核对。 */
+/** 展示任务、参数及整理入口；分组按整个任务移动，不改变逐图参数核对。 */
 export default function TaskCard({
   task,
   onReuse,
   onEditOutputs,
   onDelete,
+  onMoveToGroup,
   onClick,
   isSelected,
   disableSwipe,
@@ -754,6 +756,7 @@ export default function TaskCard({
                   />
                 </svg>
               </TaskActionButton>
+              {onMoveToGroup && <TaskActionButton tooltip="移动到分组" onClick={onMoveToGroup} className="p-1.5 rounded-md text-gray-400 hover:bg-blue-50 hover:text-blue-500 dark:hover:bg-blue-950/30"><CollectionManageIcon className="h-4 w-4" /></TaskActionButton>}
               <TaskActionButton
                 tooltip="删除任务"
                 onClick={onDelete}

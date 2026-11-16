@@ -12,6 +12,16 @@ const estimateFromDataUrl = (image: StoredImage, thumbnail?: StoredImageThumbnai
 )
 
 describe('exportZip', () => {
+  it('备份往返保留分组、任务及原图字节，只导出配置时不包含整理信息', async () => {
+    const galleryGroups = [{ id: 'group', name: '作品', taskIds: ['task'] }]
+    const opts = { options: { exportTasks: true }, exportedAt: 1700000001000, settings: DEFAULT_SETTINGS, tasks: [], images: [{ id: 'image', dataUrl: 'data:image/png;base64,AQID', createdAt: 1700000000000, source: 'generated' as const }], thumbnailsByImageId: new Map(), favoriteCollections: [], defaultFavoriteCollectionId: null, agentConversations: [], galleryGroups }
+    const exported = await buildExportZip(opts)
+    const parsed = await readExportZip(exported.bytes)
+    expect(parsed.manifest.galleryGroups).toEqual(galleryGroups)
+    expect(parsed.files[parsed.manifest.imageFiles!.image.path]).toEqual(new Uint8Array([1, 2, 3]))
+    expect((await buildExportZip({ ...opts, options: { exportConfig: true } })).manifest.galleryGroups).toBeUndefined()
+    expect((await buildExportZip({ ...opts, includeManifestData: false })).manifest.galleryGroups).toBeUndefined()
+  })
   it('omits empty customProviders in backup settings and retains non-empty providers', async () => {
     const opts = {
       options: { exportConfig: true },

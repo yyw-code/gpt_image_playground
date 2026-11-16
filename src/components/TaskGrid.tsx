@@ -6,10 +6,14 @@ import { getIndexesInRect } from '../lib/virtualGrid'
 import { useVirtualGrid } from '../hooks/useVirtualGrid'
 import { getImageRegenerationTargets, getImageVersions, getVisibleVersionTasks } from '../lib/imageRegeneration'
 import TaskCard from './TaskCard'
+import { getGalleryGroupTaskFilter } from '../lib/galleryGroups'
 
-/** 按筛选展示任务并聚合同图版本，来源缺失的版本仍独立可见。 */
+/** 按分组及现有筛选展示任务并聚合版本，来源在其他组时衍生任务独立可见。 */
 export default function TaskGrid() {
   const tasks = useStore((s) => s.tasks)
+  const galleryGroups = useStore((s) => s.galleryGroups)
+  const activeGalleryGroupId = useStore((s) => s.activeGalleryGroupId)
+  const setGalleryGroupDialog = useStore((s) => s.setGalleryGroupDialog)
   const searchQuery = useStore((s) => s.searchQuery)
   const filterStatus = useStore((s) => s.filterStatus)
   const filterFavorite = useStore((s) => s.filterFavorite)
@@ -40,8 +44,10 @@ export default function TaskGrid() {
   const filteredTasks = useMemo(() => {
     const sorted = [...tasks].sort((a, b) => b.createdAt - a.createdAt)
     const q = searchQuery.trim().toLowerCase()
+    const matchesGroup = getGalleryGroupTaskFilter(galleryGroups, activeGalleryGroupId)
     
     return getVisibleVersionTasks(sorted.filter((t) => {
+      if (!filterFavorite && !matchesGroup(t.id)) return false
       if (filterFavorite) {
         if (!t.isFavorite) return false
         if (activeFavoriteCollectionId && activeFavoriteCollectionId !== ALL_FAVORITES_COLLECTION_ID && !getTaskFavoriteCollectionIds(t, defaultFavoriteCollectionId).includes(activeFavoriteCollectionId)) return false
@@ -49,7 +55,7 @@ export default function TaskGrid() {
       if (!taskMatchesFilterStatus(t, filterStatus)) return false
       return taskMatchesSearchQuery(t, q)
     }))
-  }, [tasks, searchQuery, filterStatus, filterFavorite, activeFavoriteCollectionId, defaultFavoriteCollectionId])
+  }, [tasks, searchQuery, filterStatus, filterFavorite, activeFavoriteCollectionId, defaultFavoriteCollectionId, galleryGroups, activeGalleryGroupId])
   // 框选的事件处理只在挂载时注册，通过 ref 读取最新列表
   const filteredTasksRef = useRef(filteredTasks)
   filteredTasksRef.current = filteredTasks
@@ -331,6 +337,7 @@ export default function TaskGrid() {
               onReuse={() => reuseConfig(task)}
               onEditOutputs={() => openImageRegeneration(getImageRegenerationTargets([task]))}
               onDelete={() => handleDelete(task)}
+              onMoveToGroup={() => setGalleryGroupDialog({ mode: 'move', taskIds: [task.id] })}
               isSelected={selectedTaskIds.includes(task.id)}
             />
           </div>

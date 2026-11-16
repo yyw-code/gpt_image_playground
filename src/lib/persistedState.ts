@@ -1,4 +1,4 @@
-import type { AgentConversation, AgentInputDraft, AppMode, AppSettings, FavoriteCollection, InputImage, MaskDraft, PresetConfig, TaskParams } from '../types'
+import type { AgentConversation, AgentInputDraft, AppMode, AppSettings, FavoriteCollection, GalleryGroup, InputImage, MaskDraft, PresetConfig, TaskParams } from '../types'
 import { normalizePresetAgent, normalizeSettings } from './apiProfiles'
 import { normalizeGrokResolution, normalizeGrokAspectRatio } from './grokImage'
 import { normalizeImageAspectRatio } from './size'
@@ -6,8 +6,10 @@ import { normalizeAgentConversations } from './agentConversationState'
 import { ensureDefaultFavoriteCollection, normalizeFavoriteCollections, resolveDefaultFavoriteCollectionId } from './favoriteState'
 import { cleanStaleAgentInputDrafts, getPersistableAgentInputDrafts, isEmptyAgentInputDraft, normalizeAgentInputDraft, normalizeAgentInputDrafts, normalizeAgentInputDraftsByKey, saveGalleryInputDraft } from './inputDraftState'
 import { getPersistableAgentConversations, stripPersistedAgentConversations } from './agentResponseState'
+import { normalizeGalleryGroups } from './galleryGroups'
 
 export interface PersistedAppState {
+  galleryGroups?: GalleryGroup[]
   settings: AppSettings
   previousPresetConfig?: PresetConfig | null
   dismissedPresetProfileIds?: string[]
@@ -104,11 +106,12 @@ function normalizeParams(value: unknown, fallback: TaskParams): TaskParams {
   }
 }
 
-/** 保存独立参数及草稿来源身份，避免刷新后悄悄改用另一套配置；不复制来源密钥。 */
+/** 保存独立参数、草稿来源身份及画廊整理信息；不复制来源密钥或任务图片。 */
 export function createPersistedState(state: PersistedStateSource, includeLegacyAgentConversations = false): PersistedAppState {
   const settings = normalizeSettings(state.settings)
   const galleryInputDraft = saveGalleryInputDraft(state)
   return {
+    galleryGroups: state.galleryGroups ?? [],
     settings,
     previousPresetConfig: state.previousPresetConfig ?? null,
     dismissedPresetProfileIds: state.dismissedPresetProfileIds ?? [],
@@ -156,7 +159,7 @@ export function migratePersistedState(persistedState: unknown, _version?: number
   }
 }
 
-/** 恢复独立配置、参数及草稿复用身份；身份失效由提交校验阻止自动回退。 */
+/** 恢复配置、草稿及独立分组；旧数据缺少分组时保持所有任务未分组，不重写图片。 */
 export function normalizePersistedState(
   persistedState: unknown,
   fallback: PersistedStateFallback,
@@ -226,6 +229,7 @@ export function normalizePersistedState(
 
   return {
     state: {
+      galleryGroups: normalizeGalleryGroups(persistedState.galleryGroups),
       settings,
       reusedTaskApiProfileId: settings.persistInputOnRestart && typeof persistedState.reusedTaskApiProfileId === 'string' ? persistedState.reusedTaskApiProfileId : null,
       reusedTaskApiProfileScope: persistedState.reusedTaskApiProfileScope === 'agent' ? 'agent' : 'gallery',

@@ -8,6 +8,7 @@ import { useReleaseUpdates } from '../hooks/useReleaseUpdates'
 import MarkdownRenderer from './MarkdownRenderer'
 import { CloseIcon } from './icons'
 
+/** 展示启动公告，并让位于配置、图片及整理分组等操作弹窗。 */
 export default function AnnouncementModal({ ready }: { ready: boolean }) {
   const { pending, dismiss } = useAnnouncements(ready)
   const announcement = pending[0]
@@ -15,7 +16,7 @@ export default function AnnouncementModal({ ready }: { ready: boolean }) {
   // 启动时可能同时出现导入确认、存储错误等弹窗，公告让位于其他弹窗，关闭后再显示
   const blocked = useStore((s) => Boolean(
     s.confirmDialog || s.supportPromptOpen || s.showSettings || s.detailTaskId || s.lightboxImageId || s.maskEditorImageId || s.sketchBoard
-    || s.isManageCollectionsModalOpen || s.favoritePickerTaskIds,
+    || s.isManageCollectionsModalOpen || s.favoritePickerTaskIds || s.galleryGroupDialog,
   ))
   const updateModalOpen = useReleaseUpdates((s) => s.modalOpen)
   const visible = Boolean(announcement) && !blocked && !updateModalOpen

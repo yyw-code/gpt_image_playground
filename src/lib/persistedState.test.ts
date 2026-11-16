@@ -8,6 +8,18 @@ import { createPersistedState, mergePersistedAgentConversations, migratePersiste
 const imageA = { id: 'image-a', dataUrl: 'data:image/png;base64,image-a' }
 const collectionA: FavoriteCollection = { id: 'collection-a', name: '收藏夹 A', createdAt: 1, updatedAt: 1 }
 
+it('分组随原持久化状态往返，旧设置缺少字段时不改变配置、收藏或草稿', () => {
+  const original = source()
+  const galleryGroups = [{ id: 'group', name: '作品', taskIds: ['old-task'] }]
+  const stored = createPersistedState({ ...original, galleryGroups })
+  expect(normalizePersistedState(stored, fallback())!.state.galleryGroups).toEqual(galleryGroups)
+  const legacy = normalizePersistedState(createPersistedState(original), fallback())!.state
+  expect(legacy.galleryGroups).toEqual([])
+  expect(legacy.settings).toEqual(stored.settings)
+  expect(legacy.favoriteCollections).toEqual(stored.favoriteCollections)
+  expect(legacy.prompt).toBe(original.prompt)
+})
+
 it('重载后保留画廊和 Agent 的独立比例，并丢弃不合法的导入值', () => {
   const restored = normalizePersistedState({
     galleryParams: { ...DEFAULT_PARAMS, size: '1280x544', imageAspectRatio: '21:9' },

@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import { clearFailedTasks, useStore, taskMatchesFilterStatus, taskMatchesSearchQuery } from '../store'
 import { ALL_FAVORITES_COLLECTION_ID, getTaskFavoriteCollectionIds } from '../lib/favoriteState'
+import { getGalleryGroupTaskFilter } from '../lib/galleryGroups'
 import { useTooltip } from '../hooks/useTooltip'
 import Select from './Select'
 import { ChevronLeftIcon, CollectionManageIcon, FavoriteIcon, TrashIcon } from './icons'
@@ -43,6 +44,7 @@ function SearchActionButton({
   )
 }
 
+/** 搜索与清理失败任务均遵循当前画廊分组，收藏夹使用原有独立范围。 */
 export default function SearchBar() {
   const rootRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -58,7 +60,9 @@ export default function SearchBar() {
   const openManageCollectionsModal = useStore((s) => s.openManageCollectionsModal)
   const failedCount = useStore((s) => {
     const q = s.searchQuery.trim().toLowerCase()
+    const matchesGroup = getGalleryGroupTaskFilter(s.galleryGroups, s.activeGalleryGroupId)
     return s.tasks.filter((task) => {
+      if (!s.filterFavorite && !matchesGroup(task.id)) return false
       if (!taskMatchesFilterStatus(task, 'error')) return false
       if (s.filterFavorite) {
         if (!task.isFavorite) return false
@@ -97,11 +101,14 @@ export default function SearchBar() {
     setFilterFavorite(!filterFavorite)
   }
 
+  /** 按当前分组、收藏及搜索条件确定清理范围，确认后交给既有任务清理入口。 */
   const handleClearFailed = () => {
     const state = useStore.getState()
     const q = state.searchQuery.trim().toLowerCase()
+    const matchesGroup = getGalleryGroupTaskFilter(state.galleryGroups, state.activeGalleryGroupId)
     const failedTaskIds = state.tasks
       .filter((task) => {
+        if (!state.filterFavorite && !matchesGroup(task.id)) return false
         if (!taskMatchesFilterStatus(task, 'error')) return false
         if (state.filterFavorite) {
           if (!task.isFavorite) return false

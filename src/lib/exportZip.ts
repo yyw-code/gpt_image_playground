@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, type AsyncUnzipOptions, unzip, zip } from 'fflate'
 
-import type { AgentConversation, AppSettings, ExportData, FavoriteCollection, StoredImage, StoredImageThumbnail, TaskRecord } from '../types'
+import type { AgentConversation, AppSettings, ExportData, FavoriteCollection, GalleryGroup, StoredImage, StoredImageThumbnail, TaskRecord } from '../types'
 import { bytesToDataUrl, dataUrlToBytes } from './dataUrl'
 import { getNumberedFileNameBase, sanitizeFileNamePart } from './exportFileName'
 
@@ -30,6 +30,7 @@ export interface ExportThumbnailFile extends Omit<StoredImageThumbnail, 'thumbna
 }
 
 export interface BuildExportZipParams {
+  galleryGroups?: GalleryGroup[]
   options: BuildExportZipOptions
   exportedAt: number
   settings: AppSettings
@@ -67,6 +68,7 @@ function getExportSettings(settings: AppSettings): NonNullable<ExportData['setti
   return rest
 }
 
+/** 打包原任务、原图及整理信息；分卷仅在首卷保存完整分组，不改变图片内容。 */
 export async function buildExportZip(params: BuildExportZipParams) {
   const exportedAtDate = new Date(params.exportedAt)
   const imageTasks = params.options.exportTasks ? params.imageTasks ?? params.tasks : []
@@ -126,6 +128,7 @@ export async function buildExportZip(params: BuildExportZipParams) {
     if (params.includeManifestData !== false || params.tasks.length) manifest.tasks = params.tasks
     if (params.includeManifestData !== false || params.agentConversations.length) manifest.agentConversations = params.agentConversations
     if (params.includeManifestData !== false) {
+      manifest.galleryGroups = params.galleryGroups ?? []
       manifest.favoriteCollections = params.favoriteCollections
       manifest.defaultFavoriteCollectionId = params.defaultFavoriteCollectionId
     }
@@ -262,6 +265,7 @@ function assertExportZipFiles(manifest: ExportData, hasFile: (path: string) => b
   if (missingPath) throw new Error(`ZIP 中缺少 ${missingPath}`)
 }
 
+/** 将分组信息计入首卷大小，避免大量归属信息漏算。 */
 function getBaseManifestEstimatedBytes(params: Omit<BuildExportZipParams, 'images' | 'thumbnailsByImageId'>) {
   const manifest = {
     version: 3,
@@ -269,6 +273,7 @@ function getBaseManifestEstimatedBytes(params: Omit<BuildExportZipParams, 'image
     ...(params.options.exportConfig ? { settings: getExportSettings(params.settings) } : {}),
     ...(params.options.exportTasks ? {
       tasks: [],
+      galleryGroups: params.galleryGroups ?? [],
       favoriteCollections: params.favoriteCollections,
       defaultFavoriteCollectionId: params.defaultFavoriteCollectionId,
       agentConversations: [],
