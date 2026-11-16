@@ -7,6 +7,7 @@ let lockCount = 0
 let previousBodyOverflow = ''
 let previousBodyOverscrollBehavior = ''
 let previousDocumentOverscrollBehavior = ''
+const activeScrollBoundaries = new Set<ScrollBoundaryRef | ScrollBoundaryRef[]>()
 
 function getAllowedRoot(target: EventTarget | null, allowRefs?: ScrollBoundaryRef | ScrollBoundaryRef[]) {
   if (!(target instanceof Node) || !allowRefs) return null
@@ -17,6 +18,15 @@ function getAllowedRoot(target: EventTarget | null, allowRefs?: ScrollBoundaryRe
     if (element?.contains(target)) return element
   }
 
+  return null
+}
+
+/** 多层弹窗共存时使用命中目标的滚动边界，避免底层弹窗拦截顶层表单滚动。 */
+function getActiveAllowedRoot(target: EventTarget | null) {
+  for (const refs of [...activeScrollBoundaries].reverse()) {
+    const root = getAllowedRoot(target, refs)
+    if (root) return root
+  }
   return null
 }
 
@@ -60,6 +70,7 @@ function canScrollWithin(root: HTMLElement, target: EventTarget | null, delta: S
   return false
 }
 
+/** 锁定背景滚动；活动弹窗的允许区域共享，支持多层弹窗。 */
 export function usePreventBackgroundScroll(active: boolean, allowRefs?: ScrollBoundaryRef | ScrollBoundaryRef[]) {
   useEffect(() => {
     if (!active) return
@@ -73,12 +84,13 @@ export function usePreventBackgroundScroll(active: boolean, allowRefs?: ScrollBo
       document.documentElement.style.overscrollBehavior = 'none'
     }
     lockCount += 1
+    if (allowRefs) activeScrollBoundaries.add(allowRefs)
 
     let lastTouchX = 0
     let lastTouchY = 0
 
     const preventOutsideWheel = (event: WheelEvent) => {
-      const root = getAllowedRoot(event.target, allowRefs)
+      const root = getActiveAllowedRoot(event.target)
       if (!root || !canScrollWithin(root, event.target, { x: event.deltaX, y: event.deltaY })) {
         event.preventDefault()
       }
@@ -93,7 +105,7 @@ export function usePreventBackgroundScroll(active: boolean, allowRefs?: ScrollBo
 
     const preventOutsideTouch = (event: TouchEvent) => {
       const touch = event.touches[0]
-      const root = getAllowedRoot(event.target, allowRefs)
+      const root = getActiveAllowedRoot(event.target)
       if (!touch || !root) {
         event.preventDefault()
         return
@@ -111,6 +123,7 @@ export function usePreventBackgroundScroll(active: boolean, allowRefs?: ScrollBo
     document.addEventListener('touchmove', preventOutsideTouch, { capture: true, passive: false })
 
     return () => {
+      if (allowRefs) activeScrollBoundaries.delete(allowRefs)
       document.removeEventListener('wheel', preventOutsideWheel, { capture: true })
       document.removeEventListener('touchstart', trackTouchStart, { capture: true })
       document.removeEventListener('touchmove', preventOutsideTouch, { capture: true })
