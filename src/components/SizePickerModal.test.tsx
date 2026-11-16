@@ -72,6 +72,33 @@ describe('model-aware size picker', () => {
     } finally { act(() => root.unmount()); vi.unstubAllGlobals() }
   })
 
+  it('切换到比例通道禁用像素入口，保留自定义比例，切回支持通道后恢复', () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const container = document.createElement('div')
+    const root = createRoot(container)
+    const onSelect = vi.fn()
+    const onClose = vi.fn()
+    try {
+      const render = (ratioOnly: boolean) => act(() => root.render(<SizePickerModal currentSize="1024x1024" ratioOnly={ratioOnly} onSelect={onSelect} onClose={onClose} />))
+      const button = (label: string) => [...container.querySelectorAll('button')].find((item) => item.textContent?.trim() === label)!
+      render(false)
+      render(true)
+      for (const label of ['1K', '2K', '4K', '自定义宽高']) {
+        expect(button(label).disabled).toBe(true)
+        expect(button(label).title).toContain('无法按指定像素输出')
+        act(() => button(label).click())
+      }
+      expect(container.textContent).toContain('不保证精确比例或像素')
+      expect(button('自定义比例').disabled).toBe(false)
+      expect(onSelect).not.toHaveBeenCalled()
+      render(false)
+      for (const label of ['1K', '2K', '4K', '自定义宽高']) expect(button(label).disabled).toBe(false)
+      act(() => button('2K').click())
+      act(() => button('确定').click())
+      expect(onSelect).toHaveBeenCalledExactlyOnceWith('2048x2048')
+    } finally { act(() => root.unmount()); vi.unstubAllGlobals() }
+  })
+
   it('offers fixed 1.5 sizes while retaining disabled custom controls', () => {
     const html = renderToStaticMarkup(<SizePickerModal currentSize="1024x1024" sizeMode="fixed" onSelect={vi.fn()} onClose={vi.fn()} />)
     expect(html).toContain('1536x1024')
@@ -141,6 +168,27 @@ describe('model-aware size picker', () => {
 })
 
 describe('Grok 原生尺寸选择', () => {
+  it('禁用项不能修改草稿，1K/2K 和固定比例保持可用', () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const container = document.createElement('div')
+    const root = createRoot(container)
+    const onGrokSelect = vi.fn()
+    try {
+      act(() => root.render(<SizePickerModal currentSize="auto" sizeMode="grok" grokModel="grok-imagine-image-2.0" grokResolution="2k" grokAspectRatio="16:9" onGrokSelect={onGrokSelect} onSelect={vi.fn()} onClose={vi.fn()} />))
+      const button = (label: string) => [...container.querySelectorAll('button')].find((el) => el.textContent?.trim() === label)!
+      for (const label of ['4K', '自定义宽高', '自定义比例']) {
+        expect(button(label).disabled).toBe(true)
+        expect(button(label).title).toContain('不支持')
+        act(() => button(label).click())
+        act(() => button(label).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+      }
+      expect(onGrokSelect).not.toHaveBeenCalled()
+      for (const label of ['1K', '2K', '16:9', '21:9']) expect(button(label).disabled).toBe(false)
+      act(() => button('确定').click())
+      expect(onGrokSelect).toHaveBeenCalledExactlyOnceWith({ resolution: '2k', aspect_ratio: '16:9' })
+    } finally { act(() => root.unmount()); vi.unstubAllGlobals() }
+  })
+
   it('允许弹窗内滚轮和触摸滚动，在边界和弹窗外阻止背景滚动', () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     const container = document.createElement('div')

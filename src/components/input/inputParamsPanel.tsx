@@ -273,7 +273,7 @@ export default function InputParamsPanel({
               visible={(isFalTextToImage || ratioOnly) && sizeHint.visible}
               text={isFalTextToImage
                 ? <>fal.ai 的文生图模式不支持 <code className="rounded bg-white/10 px-1 py-0.5 font-mono">auto</code> 参数</>
-                : '按目标比例生成整张画布，实际分辨率由模型决定；按原图核对比例，偏差超过 1% 时标黄提示'}
+                : '目标比例用于引导构图，不保证精确比例或像素；实际分辨率由模型决定，偏差超过 1% 时标黄提示'}
             />
           </div>
           <div
@@ -346,7 +346,7 @@ export default function InputParamsPanel({
         <ButtonTooltip visible={streamConcurrentByN && streamConcurrentHint.visible && !nLimitHint.visible} text={isGrok ? '目标张数拆为独立单图请求，同一页面最多同时发送 10 个 Grok 请求；后端繁忙时仍可能排队，保留部分成功，不自动补图' : IS_SITE_MODE && activeProfile.provider === 'openai' ? '同一页面最多同时发送 10 个 ChatGPT 图片请求；后端繁忙时仍可能排队，保留成功图片，失败后可手动补图' : '目标张数拆为独立单图请求；张数不是并发限制，实际成功张数以结果为准'} />
       </label>
       <ParamPopoverChip label="更多" summary={moreSummary} className="sm:min-w-[5rem]">
-        {ratioOnly && <p className="text-xs text-gray-500">按目标比例生成整张画布，实际分辨率由模型决定；按原图核对比例，偏差超过 1% 时标黄提示。质量、格式是否执行以返回结果为准。</p>}
+        {ratioOnly && <p className="text-xs text-gray-500">目标比例用于引导构图，不保证精确比例或像素，实际分辨率由模型决定；1K/2K/4K 和自定义像素暂不可选。按原图核对比例，偏差超过 1% 时标黄提示。质量、格式是否执行以返回结果为准。</p>}
         {!ratioOnly && activeProfile.provider === 'openai' && capabilities.nativeOutput && <p className="text-xs text-gray-500">原生模式通过接口参数发送尺寸，不自动向提示词追加比例。质量、格式是否执行以返回结果为准；优先使用 PNG，其他格式可能被上游替换。</p>}
         {!capabilities.nativeOutput && (
           <>

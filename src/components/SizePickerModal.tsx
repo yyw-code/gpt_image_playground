@@ -91,7 +91,7 @@ export default function SizePickerModal({ currentSize, onSelect, onClose, allowA
   const autoOnly = !compositionOnly && sizeMode === 'auto'
   const currentRatio = getRequestedImageAspectRatio({ size: currentSize, imageAspectRatio })
   const customSizeDisabled = isGrok || compositionOnly || fixedSizesOnly || autoOnly
-  const sizeDisabledReason = isGrok ? 'Grok 支持原生比例与 1K/2K 档位，不支持自定义像素和 4K' : compositionOnly ? '当前通道仅支持构图比例引导，像素由接口决定' : fixedSizesOnly ? '当前模型仅支持下方固定尺寸' : '当前模型尺寸能力尚未确认，使用接口自动尺寸'
+  const sizeDisabledReason = isGrok ? '当前 Grok 通道支持固定比例与 1K/2K 档位，不支持 4K、自定义像素和自定义比例' : compositionOnly ? '当前通道无法按指定像素输出，1K/2K/4K 和自定义宽高暂不可选；仅支持比例引导，像素由接口决定' : fixedSizesOnly ? '当前模型仅支持下方固定尺寸' : '当前模型尺寸能力尚未确认，使用接口自动尺寸'
   const [fixedSize, setFixedSize] = useState(FIXED_IMAGE_SIZES.includes(currentSize) ? currentSize : 'auto')
   const currentParsedSize = parseSize(currentSize)
   const [mode, setMode] = useState<Mode>(() => {
@@ -419,7 +419,7 @@ export default function SizePickerModal({ currentSize, onSelect, onClose, allowA
               )}
             </div>
           </div>
-          {compositionOnly && <p className="text-xs text-gray-500">按所选比例生成，实际分辨率由模型决定。生成后核对原图比例，偏差超过 1% 时标黄提示。</p>}
+          {compositionOnly && <p className="text-xs text-gray-500">所选比例用于引导构图，不保证精确比例或像素，实际分辨率由模型决定。生成后核对原图比例，偏差超过 1% 时标黄提示。</p>}
           {!compositionOnly && !fixedSizesOnly && isExperimentalImageSize(previewSize) && <p className="text-xs text-amber-600">此分辨率超过常规像素范围，属于实验支持，实际输出以接口返回为准。</p>}
         </div>
 

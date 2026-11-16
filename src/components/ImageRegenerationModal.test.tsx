@@ -87,8 +87,11 @@ it('复用原下拉组件，禁用选项可见且不能写草稿，支持配置�
   const quality = await selectOption('重生成质量', 'high')
   expect(quality.getAttribute('aria-disabled')).toBe('true')
   expect(quality.textContent).toContain('当前模型或通道不支持此参数')
-  const format = await selectOption('重生成输出格式', 'webp')
-  expect(format.getAttribute('aria-disabled')).toBe('true')
+  const format = container.querySelector<HTMLButtonElement>('[aria-label="重生成输出格式"]')!
+  expect(format.disabled).toBe(true)
+  await act(async () => format.click())
+  expect(format.parentElement!.querySelector('[data-option-value]')).toBeNull()
+  expect(container.textContent).toContain('图片格式由接口决定')
   expect((mocks.state.imageRegeneration as { params?: unknown }).params).toBeUndefined()
   await selectOption('重生成配置', 'gallery:native')
   await selectOption('重生成质量', 'high')
@@ -302,4 +305,25 @@ it('公共模型下拉更新模型，更多参数的下拉保留原样式和禁�
   expect(container.querySelector<HTMLButtonElement>('[aria-label="重生成内容审核"]')?.disabled).toBe(false)
   await selectOption('重生成内容审核', 'low')
   expect(mocks.state.imageRegeneration).toMatchObject({ params: { moderation: 'low' } })
+})
+
+it('Grok 编辑输出禁用格式选择和旧本地去背景配置，切回支持通道后恢复', async () => {
+  const settings = mocks.state.settings as typeof DEFAULT_SETTINGS
+  settings.profiles[0] = createDefaultOpenAIProfile({ id: 'grok', provider: 'grok', model: 'grok-imagine-image-2.0', codexCli: false, transparentBackgroundMethod: 'local' })
+  settings.profiles.push(createDefaultOpenAIProfile({ id: 'native', name: '原生通道', codexCli: false }))
+  await renderModal()
+  const format = container.querySelector<HTMLButtonElement>('[aria-label="重生成输出格式"]')!
+  expect(format.disabled).toBe(true)
+  expect(container.textContent).toContain('图片格式由接口决定')
+  await act(async () => format.click())
+  expect(format.parentElement!.querySelector('[role="listbox"]')).toBeNull()
+  const background = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((input) => input.parentElement?.textContent?.includes('本地去背景'))!
+  expect(background.disabled).toBe(true)
+  await act(async () => background.click())
+  expect((mocks.state.imageRegeneration as { params?: unknown }).params).toBeUndefined()
+  expect(submitImageRegeneration).not.toHaveBeenCalled()
+  await selectOption('重生成配置', 'gallery:native')
+  expect(format.disabled).toBe(false)
+  await selectOption('重生成输出格式', 'jpeg')
+  expect(mocks.state.imageRegeneration).toMatchObject({ params: { output_format: 'jpeg' } })
 })

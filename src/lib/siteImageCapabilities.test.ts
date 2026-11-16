@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS } from '../types'
 import { createDefaultOpenAIProfile, normalizeSettings } from './apiProfiles'
-import { getImageParameterCapabilities, getImageRequestParameters } from './imageModels'
+import { getImageParameterCapabilities, getImageRequestParameters, usesImageAspectRatio } from './imageModels'
 import { getImageSubmissionError, normalizeParamsForSettings } from './paramCompatibility'
 import { setSiteConnection } from './siteProfiles'
 
@@ -12,6 +12,22 @@ const profile = createDefaultOpenAIProfile({ baseUrl: 'https://site.example/v1',
 afterEach(() => { setSiteConnection(); mode.IS_SITE_MODE = true })
 
 describe('本站参数按实际通道限制', () => {
+  it.each(['gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2.6-sunburst', 'gpt-image-2.6-flare'])('%s 的画廊及 Agent 使用比例引导，不开放精确像素及未经验证的质量', (model) => {
+    setSiteConnection(profile)
+    for (const apiMode of ['images', 'responses'] as const) {
+      for (const codexCli of [false, true]) {
+        const selected = { ...profile, apiMode, codexCli, model: apiMode === 'images' ? model : 'gpt-6.1-sol', imageGenerationModel: model }
+        expect(usesImageAspectRatio(selected)).toBe(true)
+        expect(getImageParameterCapabilities(selected).qualities).toEqual(['auto'])
+        const settings = normalizeSettings({ profiles: [selected], activeProfileId: selected.id })
+        const stale = { ...DEFAULT_PARAMS, quality: 'max' as const, output_compression: 80 }
+        expect(normalizeParamsForSettings(stale, settings)).toMatchObject({ quality: 'max', output_compression: 80 })
+        expect(getImageSubmissionError(stale, settings)).toContain('质量不可用')
+        expect(() => getImageRequestParameters(stale, selected)).toThrow('质量不可用')
+      }
+    }
+  })
+
   it.each(['images', 'responses'] as const)('%s 只开放已确认格式和自动质量，不沿用官方模型全部能力', (apiMode) => {
     setSiteConnection(profile)
     const selected = { ...profile, apiMode, imageGenerationModel: profile.model }
