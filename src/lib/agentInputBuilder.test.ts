@@ -133,7 +133,7 @@ describe('agent input builder', () => {
     expect(loadImage).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps declared references when an input image is missing', async () => {
+  it('没有可读取的上传原图时仅保留失效标记', async () => {
     const currentRound = round('round-1', 1, { inputImageIds: ['missing-image'], status: 'running', finishedAt: null })
 
     const input = await buildAgentApiInput({
@@ -144,8 +144,39 @@ describe('agent input builder', () => {
     })
     const serialized = JSON.stringify(input)
 
-    expect(serialized).toContain('<ref id=\\"round-1-reference-1\\" />')
+    expect(serialized).toContain('<removed_ref id=\\"round-1-reference-1\\" />')
+    expect(serialized).not.toContain('<available_refs>')
     expect(serialized).not.toContain('input_image')
+  })
+
+  it('上传原图在中间缺失时保留可用图片编号和引用顺序', async () => {
+    const currentRound = round('round-1', 1, { inputImageIds: ['one', 'missing', 'three'] })
+    const input = await buildAgentApiInput({
+      conversation: conversation([currentRound], [message(currentRound, `使用 ${getSelectedImageMentionLabel(1)} 和 ${getSelectedImageMentionLabel(2)}`)]),
+      currentRound, tasks: [], loadImage: async (id) => id === 'missing' ? null : `data:${id}`,
+    })
+    expect(input).toEqual([{ role: 'user', content: [
+      { type: 'input_text', text: expect.stringContaining('使用 <removed_ref id="round-1-reference-2" /> 和 <ref id="round-1-reference-3" />') },
+      { type: 'input_image', image_url: 'data:one' }, { type: 'input_image', image_url: 'data:three' },
+    ] }])
+    const serialized = JSON.stringify(input)
+    expect(serialized).toContain('<available_refs>\\n  <ref id=\\"round-1-reference-1\\" />\\n  <ref id=\\"round-1-reference-3\\" />\\n</available_refs>')
+    expect(serialized).not.toContain('<ref id=\\"round-1-reference-2\\"')
+  })
+
+  it('历史任务仍在但中间原图缺失时仅标记其槽位失效', async () => {
+    const previous = round('round-1', 1, { outputTaskIds: ['task'] })
+    const currentRound = round('round-2', 2)
+    const input = await buildAgentApiInput({
+      conversation: conversation([previous, currentRound], [message(previous, '生成'), message(currentRound, '继续')]),
+      currentRound, tasks: [task('task', { outputImages: ['one', 'missing', 'three'] })],
+      loadImage: async (id) => id === 'missing' ? undefined : `data:${id}`,
+    })
+    expect(input[2]).toEqual({ role: 'user', content: [
+      { type: 'input_image', image_url: 'data:one' }, { type: 'input_text', text: '<ref id="round-1-image-1" prompt="task" />' },
+      { type: 'input_text', text: '<removed_ref id="round-1-image-2" />' },
+      { type: 'input_image', image_url: 'data:three' }, { type: 'input_text', text: '<ref id="round-1-image-3" prompt="task" />' },
+    ] })
   })
 
   it('propagates image loading failures', async () => {
@@ -390,6 +421,19 @@ describe('agent input builder', () => {
         }],
       },
     ])
+  })
+
+  it('续跑时按照轮次卡片顺序保留被删除的槽位，后续图片仍标记为第 3 张', async () => {
+    const currentRound = round('round-1', 1, { outputTaskIds: ['one', 'removed', 'three'] })
+    const input = await buildAgentContinuationInput({
+      baseInput: [], currentRound, tasks: [task('one', { outputImages: ['a'] }), task('three', { outputImages: ['b'] })],
+      currentRoundOutput: [], batchTaskIds: ['one', 'removed', 'three'], toolCallsUsed: 2, maxToolCalls: 5,
+      loadImage: async (id) => `data:${id}`,
+    })
+    expect(input[0]).toMatchObject({ content: [
+      { type: 'input_image', image_url: 'data:a' }, { type: 'input_text', text: expect.stringContaining('round-1-image-1') },
+      { type: 'input_image', image_url: 'data:b' }, { type: 'input_text', text: expect.stringContaining('round-1-image-3') },
+    ] })
   })
 
   it('builds continuation with sanitized output and function results before the system message', async () => {

@@ -213,6 +213,13 @@ export function remapAgentInputDraftMentionsForPathChange(
   }
 }
 
+/** 生成草稿中的图片引用，仅保存 ID 和校验通过的画板布局；原图内容由图片库恢复。 */
+export function getPersistableInputImage(image: InputImage): InputImage {
+  const sketchLayout = normalizeSketchLayout(image.sketchLayout)
+  return { id: image.id, dataUrl: '', ...(sketchLayout ? { sketchLayout } : {}) }
+}
+
+/** 保存有效会话的非空草稿，包含当前输入和画板布局，参考图用 ID 引用图片库。 */
 export function getPersistableAgentInputDrafts(
   state: AgentInputDraftState & { agentConversations: Pick<AgentConversation, 'id'>[] },
 ) {
@@ -223,7 +230,7 @@ export function getPersistableAgentInputDrafts(
     if (!conversationIds.has(conversationId) || isEmptyAgentInputDraft(draft)) continue
     persistable[conversationId] = {
       ...copyAgentInputDraft(draft),
-      inputImages: draft.inputImages.map((img) => ({ id: img.id, dataUrl: '' })),
+      inputImages: draft.inputImages.map(getPersistableInputImage),
     }
   }
   return persistable

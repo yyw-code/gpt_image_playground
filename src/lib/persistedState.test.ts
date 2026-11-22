@@ -81,6 +81,25 @@ function fallback() {
 }
 
 describe('persisted state codec', () => {
+  it.each(['gallery', 'agent'] as const)('在 %s 模式持久化并恢复两边草稿的有效画板布局', (appMode) => {
+    const sketchLayout = { width: 100, height: 80, imageBounds: { x: 10, y: 5, width: 60, height: 70 } }
+    const inputImages = [
+      { ...imageA, sketchLayout },
+      { id: 'invalid', dataUrl: 'data:ignore', sketchLayout: { ...sketchLayout, width: 0 } },
+      { id: 'legacy', dataUrl: 'data:legacy' },
+    ]
+    const draft = { prompt: '保留参考图', inputImages, maskEditorImageId: null, maskDraft: null, updatedAt: 10 }
+    const saved = createPersistedState({ ...source(), ...draft, appMode, galleryInputDraft: draft, agentInputDrafts: { 'conversation-a': draft } })
+    const expected = [{ id: imageA.id, dataUrl: '', sketchLayout }, { id: 'invalid', dataUrl: '' }, { id: 'legacy', dataUrl: '' }]
+    expect(saved.inputImages).toEqual(expected)
+    expect(saved.galleryInputDraft?.inputImages).toEqual(expected)
+    expect(saved.agentInputDrafts['conversation-a'].inputImages).toEqual(expected)
+    const restored = normalizePersistedState(JSON.parse(JSON.stringify(saved)), fallback(), 11)!.state
+    expect(restored.inputImages).toEqual(expected)
+    expect(restored.galleryInputDraft?.inputImages).toEqual(expected)
+    expect(restored.agentInputDrafts['conversation-a'].inputImages).toEqual(expected)
+  })
+
   it('草稿刷新后保留临时复用的配置身份，关闭输入恢复则清除', () => {
     const saved = createPersistedState({ ...source({ ...DEFAULT_SETTINGS, persistInputOnRestart: true }), reusedTaskApiProfileId: 'original', reusedTaskApiProfileScope: 'agent', reusedTaskApiModel: 'original-model', reusedTaskApiProfileName: '原配置' })
     expect(normalizePersistedState(saved, fallback())!.state).toMatchObject({ reusedTaskApiProfileId: 'original', reusedTaskApiProfileScope: 'agent', reusedTaskApiModel: 'original-model' })

@@ -13,12 +13,17 @@ export const CURRENT_THUMBNAIL_VERSION = THUMBNAIL_VERSION
 const backend: typeof indexedDbBackend = isTauri ? tauriBackend : indexedDbBackend
 
 export const {
+  addTaskIfMissing,
+  addImageIfMissing,
+  addThumbnailIfMissing,
   getAllTasks,
   putTask,
   deleteTask,
   commitTaskDeletion,
   clearTasks,
   getAllAgentConversations,
+  applyAgentConversationChanges,
+  mergeAgentConversationBackups,
   putAgentConversation,
   clearAgentConversations,
   replaceAgentConversations,

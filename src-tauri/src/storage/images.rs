@@ -163,9 +163,19 @@ fn insert_row(conn: &Connection, kind: Kind, meta: &FileMeta, rel: &str, len: us
 }
 
 impl Storage {
-    /// 先写临时文件并 fsync，再在锁内 rename 到最终路径并写入数据库行。
-    /// 崩溃时最多留下没有记录的孤儿文件，不会出现有记录但文件缺失
+    /// 普通保存允许更新原图元数据和缩略图，保持原有写入语义。
     pub fn put_file(&self, kind: Kind, meta: &FileMeta, bytes: &[u8]) -> Result<()> {
+        self.write_file(kind, meta, bytes, false).map(|_| ())
+    }
+
+    /// 写入临时文件后在锁内发布文件与数据库行；只补缺时返回实际是否写入。
+    pub fn write_file(
+        &self,
+        kind: Kind,
+        meta: &FileMeta,
+        bytes: &[u8],
+        only_if_missing: bool,
+    ) -> Result<bool> {
         let stem = file_stem(&meta.id);
         let bucket = &stem
             .trim_start_matches("h-")
@@ -179,7 +189,14 @@ impl Storage {
 
         // 原图内容由 id（dataUrl 的哈希）决定，记录和文件都已存在时只更新元数据（例如补写宽高），不重写大文件。
         // 缩略图的内容会随版本变化，始终重写
-        if kind == Kind::Image {
+        if only_if_missing {
+            let conn = self.lock();
+            if let Some(file) = query_file(&conn, kind, &meta.id)? {
+                if self.root.join(file).try_exists()? {
+                    return Ok(false);
+                }
+            }
+        } else if kind == Kind::Image {
             let conn = self.lock();
             let existing: Option<(String, i64)> = conn
                 .query_row(
@@ -203,7 +220,7 @@ impl Storage {
                         meta.created_at
                     ],
                 )?;
-                return Ok(());
+                return Ok(true);
             }
         }
 
@@ -222,32 +239,33 @@ impl Storage {
 
         // 建分桶目录、rename 与写库都在同一把锁内，孤儿清理和删除不会在其间插入
         let conn = self.lock();
-        let placed = query_file(&conn, kind, &meta.id)
-            .map_err(StorageError::from)
-            .and_then(|old| {
-                fs::create_dir_all(path.parent().expect("路径必有上级目录"))?;
-                fs::rename(&tmp, &path)?;
-                Ok(old)
-            });
-        let old_file = match placed {
-            Ok(old) => old,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp);
+        let written = (|| -> Result<bool> {
+            let old_file = query_file(&conn, kind, &meta.id)?;
+            if only_if_missing {
+                // 等待临时文件写入期间，另一窗口可能已经保存了同一 ID。
+                if let Some(file) = &old_file {
+                    if self.root.join(file).try_exists()? {
+                        return Ok(false);
+                    }
+                }
+            }
+            fs::create_dir_all(path.parent().expect("路径必有上级目录"))?;
+            fs::rename(&tmp, &path)?;
+            if let Err(err) = insert_row(&conn, kind, meta, &rel, bytes.len()) {
+                if old_file.as_deref() != Some(rel.as_str()) {
+                    remove_files(self, &[rel]);
+                }
                 return Err(err);
             }
-        };
-        if let Err(err) = insert_row(&conn, kind, meta, &rel, bytes.len()) {
-            // 原记录不指向这个路径时，新文件没有任何引用，立即删除；指向同一路径时文件仍被原记录使用
-            if old_file.as_deref() != Some(rel.as_str()) {
-                remove_files(self, &[rel]);
+            if let Some(old) = old_file.filter(|old| *old != rel) {
+                remove_files(self, &[old]);
             }
-            return Err(err);
+            Ok(true)
+        })();
+        if !matches!(written, Ok(true)) {
+            let _ = fs::remove_file(&tmp);
         }
-        // 同一 id 换了扩展名时，旧文件不再被引用
-        if let Some(old) = old_file.filter(|old| *old != rel) {
-            remove_files(self, &[old]);
-        }
-        Ok(())
+        written
     }
 
     /// 记录存在但文件缺失时记录日志并按不存在处理，与 IndexedDB 中找不到图片的表现一致
@@ -429,6 +447,27 @@ mod tests {
     }
 
     const ID: &str = "ab00000000000000000000000000000000000000000000000000000000000001";
+
+    /// 备份可以补回缺失的文件；相同 ID 的原图和缩略图须保留本地字节及元数据。
+    #[test]
+    fn import_only_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        for kind in [Kind::Image, Kind::Thumbnail] {
+            let local = meta(ID, "image/png");
+            let backup = meta(ID, "image/jpeg");
+            assert!(storage.write_file(kind, &local, b"local", true).unwrap());
+            assert!(!storage.write_file(kind, &backup, b"backup", true).unwrap());
+            let (actual, bytes) = storage.get_file(kind, ID).unwrap().unwrap();
+            assert_eq!(actual.mime, local.mime);
+            assert_eq!(bytes, b"local");
+
+            let file = query_file(&storage.lock(), kind, ID).unwrap().unwrap();
+            fs::remove_file(dir.path().join(file)).unwrap();
+            assert!(storage.write_file(kind, &backup, b"backup", true).unwrap());
+            assert_eq!(storage.get_file(kind, ID).unwrap().unwrap().1, b"backup");
+        }
+    }
 
     #[test]
     fn file_stem_hashes_unsafe_ids() {

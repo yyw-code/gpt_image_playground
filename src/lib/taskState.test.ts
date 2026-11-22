@@ -30,6 +30,15 @@ function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
 }
 
 describe('task lifecycle patches', () => {
+  it('其他页面仍持有任务所有者锁时保留队列和执行状态，已关闭或无身份的页面恢复为中断', () => {
+    const live = task({ id: 'live', status: 'running', galleryOwnerId: 'active', imageRequests: [{ state: 'queued', queuedAt: 1 }] })
+    const closed = task({ id: 'closed', status: 'running', galleryOwnerId: 'closed' })
+    const legacy = task({ id: 'legacy', status: 'running' })
+    const result = markInterruptedOpenAIRunningTasks([live, closed, legacy], 1000, new Set([live.id]))
+    expect(result.tasks[0]).toBe(live)
+    expect(result.interruptedTasks.map((item) => item.id)).toEqual(['closed', 'legacy'])
+  })
+
   it('刷新时确认已提交图片引用的 saving 槽，未收到图片的请求仍为未知', () => {
     const source = task({ status: 'running', params: { ...DEFAULT_PARAMS, n: 3 }, outputImages: ['saved'], outputErrors: [{ requestIndex: 1, error: 'pending' }, { requestIndex: 2, error: 'pending' }], imageRequests: [{ state: 'saving', queuedAt: 1 }, { state: 'running', queuedAt: 1 }, { state: 'queued', queuedAt: 1 }] })
     const restored = markInterruptedOpenAIRunningTasks([source], 10).tasks[0]
@@ -100,12 +109,13 @@ describe('task lifecycle patches', () => {
 })
 
 describe('task actual params', () => {
-  it('fills missing sizes without overriding API-returned sizes', () => {
+  it('按解码宽高核对图片，无法取得宽高时仅保留其他回显', () => {
     expect(addImageSizeParam({ output_format: 'png' }, { width: 1254, height: 1254 })).toEqual({
       output_format: 'png',
       size: '1254x1254',
     })
-    expect(addImageSizeParam({ size: '1024x1024' }, { width: 1254, height: 1254 })).toEqual({ size: '1024x1024' })
+    expect(addImageSizeParam({ size: '1024x1024' }, { width: 1254, height: 1254 })).toEqual({ size: '1254x1254' })
+    expect(addImageSizeParam({ size: '3840x2160', quality: 'low' }, undefined)).toEqual({ quality: 'low' })
     expect(addImageSizeParam(undefined, { width: 0, height: 1254 })).toBeUndefined()
   })
 
@@ -125,15 +135,17 @@ describe('task actual params', () => {
       n: 1,
     })
     expect(deriveAgentImageActualParams({ size: '1024x1024' }, { width: 1536, height: 1024 })).toEqual({
-      size: '1024x1024',
+      size: '1536x1024',
       n: 1,
     })
+    expect(deriveAgentImageActualParams({ size: '3840x2160' }, undefined)).toEqual({ n: 1 })
   })
 
   it('keeps fal and async custom params per image while deriving gallery totals for other providers', () => {
     const paramsList: Array<Partial<TaskParams>> = [{ output_format: 'png', size: '1254x1254' }]
 
     expect(deriveGalleryActualParams('fal', false, { n: 8 }, paramsList, 1)).toEqual(paramsList[0])
+    expect(deriveGalleryActualParams('openai', false, { size: '3840x2160', quality: 'low' }, [], 1)?.size).toBeUndefined()
     expect(deriveGalleryActualParams('custom-provider', true, { n: 8 }, paramsList, 1)).toEqual(paramsList[0])
     expect(deriveGalleryActualParams('openai', false, { output_format: 'png' }, paramsList, 2)).toEqual({
       output_format: 'png',

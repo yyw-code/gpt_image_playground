@@ -120,6 +120,37 @@ export function normalizeAgentConversations(value: unknown): AgentConversation[]
     })
 }
 
+/** 输入按快照从新到旧排列；同 ID 保留首次遇到的轮次或消息，再按创建顺序展示。 */
+function mergeConversationEntries<T extends { id: string; createdAt: number }>(snapshots: T[][]): T[] {
+  const entries = new Map<string, T>()
+  for (const items of snapshots) {
+    for (const entry of items) {
+      if (!entries.has(entry.id)) entries.set(entry.id, entry)
+    }
+  }
+  return [...entries.values()].sort((a, b) => a.createdAt - b.createdAt)
+}
+
+/** 合并本地与备份会话中的所有分支；较新快照决定活动轮次和标题，时间相同时保留当前选择。 */
+export function mergeImportedAgentConversations(current: AgentConversation[], imported: AgentConversation[]): AgentConversation[] {
+  const byId = new Map<string, AgentConversation[]>()
+  for (const conversation of [...current, ...imported]) {
+    const snapshots = byId.get(conversation.id)
+    if (snapshots) snapshots.push(conversation)
+    else byId.set(conversation.id, [conversation])
+  }
+  return [...byId.values()].map((snapshots) => {
+    if (snapshots.length === 1) return snapshots[0]
+    snapshots.sort((a, b) => b.updatedAt - a.updatedAt)
+    return {
+      ...snapshots[0],
+      activeRoundId: snapshots.find((snapshot) => snapshot.activeRoundId)?.activeRoundId ?? null,
+      rounds: mergeConversationEntries(snapshots.map((snapshot) => snapshot.rounds)),
+      messages: mergeConversationEntries(snapshots.map((snapshot) => snapshot.messages)),
+    }
+  })
+}
+
 function getAgentRoundChildren(conversation: AgentConversation, parentRoundId: string | null) {
   return conversation.rounds.filter((round) => (round.parentRoundId ?? null) === parentRoundId)
 }
@@ -254,6 +285,11 @@ export function getAgentRoundTaskIds(round: AgentRound, tasks: TaskRecord[]) {
       .filter((task) => task.agentRoundId === round.id)
       .map((task) => task.id),
   ]).filter((taskId) => existingTaskIds.has(taskId))
+}
+
+/** 判断轮次已有可保留的成图；同时兼容仅由任务记录关联轮次的历史数据。 */
+export function hasSavedAgentRoundImages(round: AgentRound, tasks: TaskRecord[]) {
+  return getAgentRoundTaskIds(round, tasks.filter((task) => task.outputImages.length > 0)).length > 0
 }
 
 export function getAgentConversationTaskIds(conversation: AgentConversation | null | undefined, tasks: TaskRecord[]) {

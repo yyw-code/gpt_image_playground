@@ -2,7 +2,7 @@ import type { GalleryGroup } from '../types'
 
 export const UNGROUPED_GALLERY_ID = '__ungrouped__'
 
-/** 校验本地或备份中的分组；一个任务只保留首次出现的归属，旧数据缺字段时为空。 */
+/** 校验本地或备份中的分组和可选来源；一个任务只保留首次出现的归属，旧数据缺字段时为空。 */
 export function normalizeGalleryGroups(value: unknown): GalleryGroup[] {
   if (!Array.isArray(value)) return []
   const ids = new Set<string>()
@@ -15,7 +15,11 @@ export function normalizeGalleryGroups(value: unknown): GalleryGroup[] {
       assigned.add(id)
       return true
     }) : []
-    return [{ id: item.id, name: item.name.trim().slice(0, 60), taskIds }]
+    const source = item.importedFrom
+    const importedFrom = source && typeof source.id === 'string' && source.id && source.id !== UNGROUPED_GALLERY_ID && typeof source.name === 'string' && source.name.trim()
+      ? { id: source.id, name: source.name.trim().slice(0, 60) }
+      : undefined
+    return [{ id: item.id, name: item.name.trim().slice(0, 60), taskIds, ...(importedFrom && { importedFrom }) }]
   })
 }
 
@@ -43,25 +47,27 @@ export function moveGalleryGroupTasks(groups: GalleryGroup[], taskIds: string[],
   }))
 }
 
-/** 合并备份分组；同 ID 不同名称另建分组，已有任务归属优先，旧备份不会清空本地分组。 */
+/** 按来源标识和原名称合并备份；ID 冲突时另建并记录来源，重复导入保留本地名称和已有任务归属。 */
 export function mergeGalleryGroups(current: GalleryGroup[], imported: unknown, validTaskIds: Set<string>, createId: () => string): GalleryGroup[] {
   const result = current.map((group) => ({ ...group, taskIds: [...group.taskIds] }))
   const assigned = new Set(current.flatMap((group) => group.taskIds))
   const candidates = Array.isArray(imported) ? imported.flatMap((item) => normalizeGalleryGroups([item])) : []
   const reserved = new Set([...current, ...candidates].map((group) => group.id))
   for (const group of candidates) {
-    const existing = result.find((item) => item.id === group.id)
-    let id = group.id
-    if (existing && existing.name !== group.name) {
-      do { id = createId() } while (reserved.has(id) || id === UNGROUPED_GALLERY_ID || !id)
-      reserved.add(id)
+    const source = group.importedFrom ?? { id: group.id, name: group.name }
+    let target = result.find((item) => {
+      const origin = item.importedFrom ?? item
+      return origin.id === source.id && origin.name === source.name
+    })
+    if (!target) {
+      let id = group.id
+      if (result.some((item) => item.id === id)) {
+        do { id = createId() } while (reserved.has(id) || id === UNGROUPED_GALLERY_ID || !id)
+        reserved.add(id)
+      }
+      target = { ...group, id, taskIds: [], ...(id !== group.id && { importedFrom: source }) }
+      result.push(target)
     }
-    const target = existing?.name === group.name ? existing : {
-      id,
-      name: group.name,
-      taskIds: [],
-    }
-    if (target !== existing) result.push(target)
     for (const id of group.taskIds) {
       if (!validTaskIds.has(id) || assigned.has(id)) continue
       target.taskIds.push(id)

@@ -113,6 +113,7 @@ function getPageScrollTop() {
   return window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0
 }
 
+/** 展示当前 Agent 分支；失败原因、已返回的正文与已保存的图片可以同时查看。 */
 export default function AgentWorkspace() {
   const conversations = useStore((s) => s.agentConversations)
   const conversationsLoaded = useStore((s) => s.agentConversationsLoaded)
@@ -783,7 +784,11 @@ export default function AgentWorkspace() {
                 const favoriteTasksForRound = tasksForRound.filter((task) => (task.outputImages?.length ?? 0) > 0)
                 const hasRoundFavoriteTasks = favoriteTasksForRound.length > 0
                 const allRoundTasksFavorited = hasRoundFavoriteTasks && favoriteTasksForRound.every((task) => task.isFavorite)
-                const assistantBlocks = isAssistant ? getAgentAssistantBlocks(round ?? null, taskSlotsForRound, tasks, Boolean(message.content.trim())) : []
+                const failureMessage = round?.status === 'error' && isAssistant && round.error !== '已停止生成。'
+                  ? round.error || message.content.replace(/^请求失败：/, '')
+                  : ''
+                const errorOnlyText = Boolean(failureMessage && message.content.startsWith('请求失败：'))
+                const assistantBlocks = isAssistant ? getAgentAssistantBlocks(round ?? null, taskSlotsForRound, tasks, !errorOnlyText && Boolean(message.content.trim())) : []
                 const inputImagesForRound = (round?.inputImageIds || []).map(id => ({ id, dataUrl: '' }))
                 const parts = getPromptMentionParts(message.content, inputImagesForRound)
                 return (
@@ -822,17 +827,16 @@ export default function AgentWorkspace() {
                       </div>
                     )}
 
-                    {round?.status === 'error' && isAssistant && message.content.startsWith('请求失败：') ? (
+                    {failureMessage && (
                       <div
                         data-selectable-text
                         className="-m-2 flex cursor-copy select-text flex-col rounded-xl p-2 transition-colors hover:bg-red-500/[0.1] dark:hover:bg-red-500/[0.16]"
                         title="点击复制完整报错"
                         onPointerDown={handleErrorCopyPointerDown}
-                        onClick={(e) => handleErrorCopyClick(e, message.content)}
+                        onClick={(e) => handleErrorCopyClick(e, failureMessage)}
                       >
                         {(() => {
-                          const content = message.content.replace(/^请求失败：/, '');
-                          const [mainErr, ...hints] = content.split('\n提示：');
+                          const [mainErr, ...hints] = failureMessage.split('\n提示：')
                           return (
                             <>
                               <div className="flex items-start gap-2 text-red-500 dark:text-red-400">
@@ -852,7 +856,8 @@ export default function AgentWorkspace() {
                           );
                         })()}
                       </div>
-                    ) : (
+                    )}
+                    {(!errorOnlyText || assistantBlocks.length > 0) && (
                       <div data-selectable-text className={`text-[15px] leading-relaxed text-gray-800 dark:text-gray-100 ${!isAssistant ? 'select-text' : ''}`}>
                         {isAssistant ? (
                           <>

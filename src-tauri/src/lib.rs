@@ -45,6 +45,8 @@ pub fn run() {
             storage::commands::tasks_clear,
             storage::commands::tasks_commit_deletion,
             storage::commands::conversations_get_all,
+            storage::commands::conversations_read,
+            storage::commands::conversations_commit_changes,
             storage::commands::conversation_put,
             storage::commands::conversations_clear,
             storage::commands::conversations_replace,

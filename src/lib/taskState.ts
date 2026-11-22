@@ -23,12 +23,12 @@ export function createTaskErrorPatch(task: Pick<TaskRecord, 'createdAt' | 'start
   }
 }
 
-/** 刷新后将未完成的同步任务标为中断，清理页面队列进度，保留已保存图片供手动补图。 */
-export function markInterruptedOpenAIRunningTasks(tasks: TaskRecord[], now: number) {
+/** 刷新后保留其他存活页面的排队和生成任务；将其余未完成同步请求标为中断，留存已保存图片。 */
+export function markInterruptedOpenAIRunningTasks(tasks: TaskRecord[], now: number, liveTaskIds: ReadonlySet<string> = new Set()) {
   const interruptedTasks: TaskRecord[] = []
   const updatedTasks = tasks.map((task) => {
     const isOpenAITask = (task.apiProvider ?? 'openai') !== 'fal'
-    if (task.status !== 'running' || !isOpenAITask || task.customTaskId) return task
+    if (task.status !== 'running' || liveTaskIds.has(task.id) || !isOpenAITask || task.customTaskId) return task
     const slots = getTaskOutputSlots(task)
 
     const updated: TaskRecord = {
@@ -66,22 +66,24 @@ export function mapActualParamsByImage(outputIds: string[], paramsList: Array<Ac
   return mapped && Object.keys(mapped).length > 0 ? mapped : undefined
 }
 
-export function hasActualSizeParam(params: ActualParams | undefined) {
-  return Boolean(params?.size)
-}
-
+/** 将原图解码宽高与其他接口回显合并；未能解码时移除不可核实的接口尺寸。 */
 export function addImageSizeParam(params: ActualParams | undefined, size: ImageSize | undefined): ActualParams | undefined {
-  if (hasActualSizeParam(params) || !size?.width || !size.height) return params
-  return { ...(params ?? {}), size: `${size.width}x${size.height}` }
+  if (size?.width && size.height) return { ...params, size: `${size.width}x${size.height}` }
+  if (!params?.size) return params
+  const remaining = { ...params }
+  delete remaining.size
+  return hasActualParams(remaining) ? remaining : undefined
 }
 
+/** 记录 Agent 单图的实测尺寸和一张输出，质量等字段保留接口回显。 */
 export function deriveAgentImageActualParams(params: ActualParams | undefined, size: ImageSize | undefined): ActualParams {
   return {
-    ...(addImageSizeParam(hasActualParams(params) ? params : undefined, size) ?? {}),
+    ...addImageSizeParam(params, size),
     n: 1,
   }
 }
 
+/** 汇总已保存图像数量和接口参数；任务级尺寸仅取经过原图核对的逐图结果。 */
 export function deriveGalleryActualParams(
   provider: ApiProvider,
   isAsyncCustomTask: boolean,
@@ -93,7 +95,7 @@ export function deriveGalleryActualParams(
   const firstParams = firstActualParams(paramsList)
   return {
     ...resultParams,
-    size: firstParams?.size ?? resultParams?.size,
+    size: firstParams?.size,
     n: outputCount,
   }
 }

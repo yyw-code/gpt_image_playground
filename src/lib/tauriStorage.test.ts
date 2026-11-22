@@ -161,6 +161,16 @@ describe('tauriStorage', () => {
     expect(invoke).toHaveBeenCalledTimes(2)
   })
 
+  it('导入依赖的收藏夹元数据写入失败时必须拒绝，稍后可重试保存', async () => {
+    const { tauriStorage, flushTauriStorage } = await setup()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    tauriStorage.setItem('gpt-image-playground', 'favorite-collections')
+    invoke.mockRejectedValueOnce({ code: 'db', message: 'disk full' })
+    await expect(flushTauriStorage('gpt-image-playground')).rejects.toThrow('disk full')
+    await expect(flushTauriStorage('gpt-image-playground')).resolves.toBeUndefined()
+    expect(invoke).toHaveBeenCalledTimes(2)
+  })
+
   it('值没变时跳过写入，也不推迟已有的防抖', async () => {
     const { tauriStorage } = await setup({ k: '1' })
     tauriStorage.setItem('k', '1')

@@ -165,7 +165,7 @@ function isProfileApiProxyEligible(settings: AppSettings, profile: ApiProfile) {
   return !isAsyncCustomProvider(customProvider)
 }
 
-/** 管理画廊、Agent 及通用设置，说明本站目标比例与 CLI 原生参数边界；支持本站密钥选择，返回时保存草稿。 */
+/** 管理画廊、Agent 及通用设置，展示本站参数和密钥选项及任务导入规则，返回时保存草稿。 */
 export default function SettingsPage() {
   const showSettings = useStore((s) => s.showSettings)
   const settingsTabRequest = useStore((s) => s.settingsTabRequest)
@@ -1678,7 +1678,7 @@ export default function SettingsPage() {
                     <ImportIcon className="w-4 h-4 text-gray-700 dark:text-gray-300" />
                     <h4 className="text-sm font-bold text-gray-800 dark:text-gray-100">导入数据</h4>
                   </div>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">支持一次导入多个普通备份；分卷备份请一次性选中同一批次的全部分卷</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">导入任务时保留本地已有的任务和图片，只补回缺失记录。支持一次导入多个普通备份，分卷备份请同时选中全部分卷。</p>
                   <div className="flex flex-wrap gap-x-6 gap-y-3">
                     {!presetConfigOnly && <Checkbox
                       checked={importConfig}

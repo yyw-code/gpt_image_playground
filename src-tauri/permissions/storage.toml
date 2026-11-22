@@ -8,6 +8,8 @@ commands.allow = [
   "tasks_clear",
   "tasks_commit_deletion",
   "conversations_get_all",
+  "conversations_read",
+  "conversations_commit_changes",
   "conversation_put",
   "conversations_clear",
   "conversations_replace",

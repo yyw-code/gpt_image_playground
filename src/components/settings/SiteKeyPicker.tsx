@@ -5,11 +5,12 @@ import { IS_SITE_MODE } from '../../lib/siteMode'
 
 interface SiteKeyPickerProps {
   profile: ApiProfile
+  requireImageGeneration?: boolean
   onSelect: (apiKey: string) => void
 }
 
-/** 读取同源主站的本人密钥，只展示当前类型下可选的候选；列表仅驻留内存，账号或配置变化时丢弃。 */
-export default function SiteKeyPicker({ profile, onSelect }: SiteKeyPickerProps) {
+/** 读取同源主站的本人密钥，按配置用途筛选；候选仅驻留内存，账号或连接变化时丢弃。 */
+export default function SiteKeyPicker({ profile, requireImageGeneration = true, onSelect }: SiteKeyPickerProps) {
   const [session, setSession] = useState(readSiteSessionToken)
   const [result, setResult] = useState<{ connection: object; token: string; data: SiteKeyPage } | null>(null)
   const [loading, setLoading] = useState(false)
@@ -18,7 +19,7 @@ export default function SiteKeyPicker({ profile, onSelect }: SiteKeyPickerProps)
   const request = useRef<AbortController | null>(null)
   const connection = useMemo(() => ({}), [profile.id, profile.provider, profile.baseUrl, profile.apiProxy, session])
   const current = result?.connection === connection && result.token === readSiteSessionToken() ? result.data : null
-  const availableKeys = current?.items.filter((item) => !getSiteKeyUnavailableReason(item, profile.provider)) ?? []
+  const availableKeys = current?.items.filter((item) => !getSiteKeyUnavailableReason(item, profile.provider, requireImageGeneration)) ?? []
   const selected = availableKeys.find((item) => item.key === profile.apiKey.trim())
 
   useEffect(() => {
@@ -67,7 +68,7 @@ export default function SiteKeyPicker({ profile, onSelect }: SiteKeyPickerProps)
     }
   }
 
-  /** 选择前复核会话与可用状态，只向当前配置填入用户明确选择的密钥。 */
+  /** 选择前复核会话和对当前用途的权限，只填入用户明确选择的密钥。 */
   const selectKey = (item: SiteKey) => {
     if (!result || result.token !== readSiteSessionToken()) {
       setResult(null)
@@ -75,7 +76,7 @@ export default function SiteKeyPicker({ profile, onSelect }: SiteKeyPickerProps)
       setSession(readSiteSessionToken())
       return
     }
-    const reason = getSiteKeyUnavailableReason(item, profile.provider)
+    const reason = getSiteKeyUnavailableReason(item, profile.provider, requireImageGeneration)
     if (reason) { setError(reason); return }
     onSelect(item.key)
     setOpen(false)

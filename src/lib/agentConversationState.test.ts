@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentConversation, AgentRound } from '../types'
-import { getAgentBranchLeafId, getAgentRoundPath, getConversationSearchText, normalizeAgentConversations } from './agentConversationState'
+import { getAgentBranchLeafId, getAgentRoundPath, getConversationSearchText, mergeImportedAgentConversations, normalizeAgentConversations } from './agentConversationState'
 
 function round(id: string, parentRoundId: string | null, index: number): AgentRound {
   return {
@@ -31,6 +31,18 @@ function conversation(rounds: AgentRound[], activeRoundId: string | null): Agent
 }
 
 describe('agent conversation state', () => {
+  it('多个备份逐轮采用包含该轮次的最近快照，选择文件的顺序不影响结果', () => {
+    const shared = round('shared', null, 1)
+    const local = conversation([shared], 'shared')
+    const middle = { ...conversation([{ ...shared, prompt: '已修订' }], 'shared'), updatedAt: 5 }
+    const latest = { ...conversation([round('other', null, 1)], 'other'), updatedAt: 10, title: '最近标题' }
+    for (const backups of [[latest, middle], [middle, latest]]) {
+      const [result] = mergeImportedAgentConversations([local], backups)
+      expect(result).toMatchObject({ activeRoundId: 'other', title: '最近标题' })
+      expect(result.rounds.find((item) => item.id === 'shared')?.prompt).toBe('已修订')
+    }
+  })
+
   it('stops traversing cyclic parent relationships', () => {
     const value = conversation([
       round('round-a', 'round-b', 1),

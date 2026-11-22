@@ -5,6 +5,8 @@ import {
   collectAgentRoundOutputImageSlots,
   getAgentCurrentReferenceId,
   getAgentGeneratedImageReferenceId,
+  getAgentReferenceTag,
+  getAgentRemovedReferenceTag,
   replaceAgentPromptImageReferencesForApi,
 } from './agentImageReferences'
 import { getAgentRoundResponseOutput, sanitizeResponseOutputForInput } from './agentResponseState'
@@ -30,6 +32,7 @@ interface BuildAgentContinuationInputOptions {
   loadImage: LoadImage
 }
 
+/** 根据实际读到的原图构建用户消息，保留上传槽位编号；读取异常交给调用方处理。 */
 async function createUserInputItem(
   conversation: AgentConversation,
   round: AgentRound,
@@ -37,15 +40,24 @@ async function createUserInputItem(
   tasks: TaskRecord[],
   loadImage: LoadImage,
 ) {
-  const imageDataUrls: string[] = []
-  for (const id of round.inputImageIds) {
-    const dataUrl = await loadImage(id)
-    if (dataUrl) imageDataUrls.push(dataUrl)
-  }
   const rounds = getAgentRoundPath(conversation, round.id)
-  const text = replaceAgentPromptImageReferencesForApi(message.content, round, rounds, tasks)
-  const referenceText = round.inputImageIds.length > 0
-    ? `\n\n<available_refs>${round.inputImageIds.map((_, index) => `\n  <ref id="${getAgentCurrentReferenceId(round, index)}" />`).join('')}\n</available_refs>`
+  let text = replaceAgentPromptImageReferencesForApi(message.content, round, rounds, tasks)
+  const availableRefs: string[] = []
+  const imageDataUrls: string[] = []
+  for (const [index, id] of round.inputImageIds.entries()) {
+    const dataUrl = await loadImage(id)
+    const referenceId = getAgentCurrentReferenceId(round, index)
+    const tag = getAgentReferenceTag(referenceId)
+    if (dataUrl) {
+      availableRefs.push(tag)
+      imageDataUrls.push(dataUrl)
+    } else {
+      const removed = getAgentRemovedReferenceTag(referenceId)
+      text = text.includes(tag) ? text.split(tag).join(removed) : `${text}\n\n${removed}`
+    }
+  }
+  const referenceText = availableRefs.length > 0
+    ? `\n\n<available_refs>\n  ${availableRefs.join('\n  ')}\n</available_refs>`
     : ''
   return {
     role: 'user',
@@ -74,45 +86,47 @@ function createGeneratedImageReferencePart(round: AgentRound, task: TaskRecord, 
   }
 }
 
+/** 回放历史输出，按原槽位配对原图和标签；已删除的任务和找不到的文件均保留失效标记。 */
 async function createGeneratedImagesInputItem(round: AgentRound, tasks: TaskRecord[], loadImage: LoadImage) {
   const content: Array<{ type: string; text?: string; image_url?: string }> = []
   let imageIndex = 0
   for (const taskId of round.outputTaskIds) {
     const task = tasks.find((item) => item.id === taskId)
     if (!task) {
-      content.push({ type: 'input_text', text: `<removed_ref id="${getAgentGeneratedImageReferenceId(round, imageIndex)}" />` })
+      content.push({ type: 'input_text', text: getAgentRemovedReferenceTag(getAgentGeneratedImageReferenceId(round, imageIndex)) })
       imageIndex += 1
       continue
     }
     for (const imageId of task.outputImages) {
       const dataUrl = await loadImage(imageId)
-      if (dataUrl) content.push({ type: 'input_image', image_url: dataUrl })
-      content.push(createGeneratedImageReferencePart(round, task, imageIndex))
+      if (dataUrl) {
+        content.push({ type: 'input_image', image_url: dataUrl })
+        content.push(createGeneratedImageReferencePart(round, task, imageIndex))
+      } else {
+        content.push({ type: 'input_text', text: getAgentRemovedReferenceTag(getAgentGeneratedImageReferenceId(round, imageIndex)) })
+      }
       imageIndex += 1
     }
   }
   return content.length > 0 ? { role: 'user', content } : null
 }
 
+/** 按整轮固定槽位给本次批次的图片打标，跳过已删除或未完成的卡片时仍保留后续图片的原编号。 */
 async function createBatchImagesInputItem(round: AgentRound, tasks: TaskRecord[], batchTaskIds: string[], loadImage: LoadImage) {
   const content: Array<{ type: string; text?: string; image_url?: string }> = []
-  let baseImageIndex = 0
+  const selected = new Set(batchTaskIds)
+  let imageIndex = 0
   for (const taskId of round.outputTaskIds) {
-    if (batchTaskIds.includes(taskId)) break
     const task = tasks.find((item) => item.id === taskId)
-    baseImageIndex += task ? task.outputImages.length : 1
-  }
-
-  let imageIndex = baseImageIndex
-  for (const taskId of batchTaskIds) {
-    const task = tasks.find((item) => item.id === taskId)
-    if (!task || task.status !== 'done') continue
-    for (const imageId of task.outputImages) {
-      const dataUrl = await loadImage(imageId)
-      if (dataUrl) content.push({ type: 'input_image', image_url: dataUrl })
-      content.push(createGeneratedImageReferencePart(round, task, imageIndex))
-      imageIndex += 1
+    if (task?.status === 'done' && selected.has(taskId)) {
+      for (const [offset, imageId] of task.outputImages.entries()) {
+        const dataUrl = await loadImage(imageId)
+        if (!dataUrl) continue
+        content.push({ type: 'input_image', image_url: dataUrl })
+        content.push(createGeneratedImageReferencePart(round, task, imageIndex + offset))
+      }
     }
+    imageIndex += task ? task.outputImages.length : 1
   }
   return content.length > 0 ? { role: 'user', content } : null
 }

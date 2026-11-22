@@ -119,6 +119,20 @@ describe('主站本人密钥查询', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it.each(['openai', 'grok', 'composite'])('按密钥用途核对 %s 分组的生图权限，兼容无权限字段的旧响应', async (platform) => {
+    const provider = platform === 'grok' ? 'grok' : 'openai'
+    const group = { name: '测试分组', platform }
+    fetchMock.mockResolvedValue(response([
+      { ...rawKey, group: { ...group, allow_image_generation: false } },
+      { ...rawKey, group: { ...group, allow_image_generation: true } },
+      { ...rawKey, group },
+      { ...rawKey, group: null },
+    ]))
+    const { items } = await fetchSiteKeys(profile)
+    expect(items.map((item) => getSiteKeyUnavailableReason(item, provider))).toEqual(['分组未开启生图权限', null, null, null])
+    expect(getSiteKeyUnavailableReason(items[0], provider, false)).toBeNull()
+  })
+
   it('禁用、过期、耗尽、脱敏、分组错误的密钥都不能选择', async () => {
     fetchMock.mockResolvedValue(response())
     const item = (await fetchSiteKeys(profile)).items[0]

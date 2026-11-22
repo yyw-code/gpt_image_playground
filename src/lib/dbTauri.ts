@@ -1,5 +1,6 @@
 import { invoke, type InvokeArgs, type InvokeOptions } from '@tauri-apps/api/core'
-import type { AgentConversation, TaskRecord, StoredImage, StoredImageThumbnail } from '../types'
+import type { AgentConversation, AgentConversationChange, TaskRecord, StoredImage, StoredImageThumbnail } from '../types'
+import { groupAgentConversationChanges, mergeAgentConversationChange } from './agentConversationChanges'
 import { base64ToBytes, bytesToBase64 } from './dataUrl'
 
 // 与 src-tauri/src/storage/images.rs 中的 RAW_DATA_URL_MIME 保持一致
@@ -62,15 +63,36 @@ function decodeFile(res: ArrayBuffer): { meta: FileMeta; bytes: Uint8Array } | u
   return { meta, bytes: buf.subarray(4 + len) }
 }
 
-/** 元数据可能来自外部备份：非有限数值和未知 source 直接忽略；id 可能含任意字符，编码后再放进请求头 */
-function putFile(cmd: string, id: string, dataUrl: string, meta: Record<string, unknown>) {
+/** 将原图或缩略图及有效元数据传入 Rust，导入模式在存储锁内只补缺失文件，返回是否保存。 */
+function putFile(file: StoredImage | StoredImageThumbnail, onlyIfMissing = false): Promise<boolean> {
+  const thumbnail = 'thumbnailDataUrl' in file
+  const dataUrl = thumbnail ? file.thumbnailDataUrl : file.dataUrl
+  const meta = thumbnail
+    ? { width: file.width, height: file.height, 'thumbnail-version': file.thumbnailVersion }
+    : { width: file.width, height: file.height, 'created-at': file.createdAt }
   const payload = dataUrlToPayload(dataUrl)
-  const headers: Record<string, string> = { 'x-id': encodeURIComponent(id), 'x-mime': payload.mime }
+  const headers: Record<string, string> = { 'x-id': encodeURIComponent(file.id), 'x-mime': payload.mime }
+  if (onlyIfMissing) headers['x-only-if-missing'] = 'true'
   for (const [key, value] of Object.entries(meta)) {
     if (Number.isFinite(value)) headers[`x-${key}`] = String(value)
   }
-  if (meta.source === 'upload' || meta.source === 'generated' || meta.source === 'mask') headers['x-source'] = meta.source
-  return call<null>(cmd, payload.bytes, { headers })
+  if (!thumbnail && (file.source === 'upload' || file.source === 'generated' || file.source === 'mask')) headers['x-source'] = file.source
+  return call<boolean>(thumbnail ? 'thumbnail_put' : 'image_put', payload.bytes, { headers })
+}
+
+/** 从备份新增任务，已有任务保持不变并返回 false。 */
+export function addTaskIfMissing(task: TaskRecord): Promise<boolean> {
+  return call('task_put', { id: task.id, data: JSON.stringify(task), onlyIfMissing: true })
+}
+
+/** 从备份补回缺失的原图和元数据，已有本地文件优先。 */
+export function addImageIfMissing(image: StoredImage): Promise<boolean> {
+  return putFile(image, true)
+}
+
+/** 从备份补回缺失的缩略图，返回是否实际写入。 */
+export function addThumbnailIfMissing(thumbnail: StoredImageThumbnail): Promise<boolean> {
+  return putFile(thumbnail, true)
 }
 
 // ===== Tasks =====
@@ -89,8 +111,9 @@ export async function deleteTask(id: string): Promise<undefined> {
   return undefined
 }
 
-export async function commitTaskDeletion(deletedTaskIds: string[], updatedTasks: TaskRecord[], updatedConversations: AgentConversation[]): Promise<undefined> {
-  await call('tasks_commit_deletion', { deletedIds: deletedTaskIds, tasks: toDocs(updatedTasks), conversations: toDocs(updatedConversations) })
+/** 删除指定任务、更新关联任务和会话；原生事务遇到会话并发修改时重新读取合并。 */
+export async function commitTaskDeletion(deletedTaskIds: string[], updatedTasks: TaskRecord[], changes: AgentConversationChange[]): Promise<undefined> {
+  await commitConversationChanges(changes, deletedTaskIds, updatedTasks)
   return undefined
 }
 
@@ -100,6 +123,37 @@ export async function clearTasks(): Promise<undefined> {
 }
 
 // ===== Agent conversations =====
+
+/** 读取受影响会话的原始 JSON 作为版本凭据；冲突时重新合并，其他错误交由调用方处理。 */
+async function commitConversationChanges(changes: AgentConversationChange[], deletedIds: string[] = [], updatedTasks: TaskRecord[] = []) {
+  const byId = groupAgentConversationChanges(changes)
+  if (!byId.size && !deletedIds.length && !updatedTasks.length) return
+  const ids = [...byId.keys()]
+  const tasks = toDocs(updatedTasks)
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const rows = ids.length ? await call<Array<{ id: string; data: string }>>('conversations_read', { ids }) : []
+    const raw = new Map(rows.map((row) => [row.id, row.data]))
+    const conversations = ids.map((id) => {
+      const expected = raw.get(id) ?? null
+      let merged: AgentConversation | undefined = expected === null ? undefined : JSON.parse(expected)
+      for (const change of byId.get(id)!) merged = mergeAgentConversationChange(merged, change)
+      return { id, expected, next: merged ? JSON.stringify(merged) : null }
+    })
+    if (await call<boolean>('conversations_commit_changes', { deletedIds, tasks, conversations })) return
+  }
+  throw new Error('会话正被频繁修改，本次保存尚未完成，请重试')
+}
+
+/** 只持久化本次增删改涉及的会话，保留其他窗口已写入的分支和消息。 */
+export function applyAgentConversationChanges(changes: AgentConversationChange[]): Promise<void> {
+  return commitConversationChanges(changes)
+}
+
+/** 将备份分支合入最新的会话记录，返回存储中全部会话供工作台恢复。 */
+export async function mergeAgentConversationBackups(conversations: AgentConversation[]): Promise<AgentConversation[]> {
+  await applyAgentConversationChanges(conversations.map((next) => ({ next })))
+  return getAllAgentConversations()
+}
 
 export function getAllAgentConversations(): Promise<AgentConversation[]> {
   return call('conversations_get_all')
@@ -184,12 +238,9 @@ export async function getStoredImageThumbnail(id: string): Promise<StoredImageTh
   }
 }
 
+/** 保存缩略图及尺寸，可替换旧缩略图，成功后返回其 ID。 */
 export async function putImageThumbnail(thumbnail: StoredImageThumbnail): Promise<IDBValidKey> {
-  await putFile('thumbnail_put', thumbnail.id, thumbnail.thumbnailDataUrl, {
-    width: thumbnail.width,
-    height: thumbnail.height,
-    'thumbnail-version': thumbnail.thumbnailVersion,
-  })
+  await putFile(thumbnail)
   return thumbnail.id
 }
 
@@ -207,13 +258,9 @@ export function getAllImageIds(): Promise<string[]> {
   return call('image_ids')
 }
 
+/** 保存原图与元数据，可覆盖现有记录，成功后返回其 ID。 */
 export async function putImage(image: StoredImage): Promise<IDBValidKey> {
-  await putFile('image_put', image.id, image.dataUrl, {
-    width: image.width,
-    height: image.height,
-    source: image.source,
-    'created-at': image.createdAt,
-  })
+  await putFile(image)
   return image.id
 }
 

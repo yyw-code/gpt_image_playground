@@ -9,7 +9,7 @@ use tauri::State;
 
 use super::images::encode_file;
 use super::{
-    Doc, FileMeta, ImageStat, Kind, Result, Storage, StorageError, StorageInfo, StorageState,
+    ConversationWrite, Doc, FileMeta, ImageStat, Kind, Result, Storage, StorageError, StorageInfo, StorageState,
     CONVERSATIONS, TASKS,
 };
 
@@ -41,16 +41,17 @@ fn number_header(headers: &HeaderMap, name: &str) -> Option<i64> {
         .map(|n| n.round() as i64)
 }
 
-/// 原始请求体为文件内容，元数据放在 x-* 请求头中
+/// 解析文件内容及元数据；导入请求通过 x-only-if-missing 要求仅补缺，返回是否实际写入。
 async fn put_from_request(
     state: State<'_, StorageState>,
     request: Request<'_>,
     kind: Kind,
-) -> Result<()> {
+) -> Result<bool> {
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err(StorageError::new("invalid_argument", "请求体必须是二进制"));
     };
     let headers = request.headers();
+    let only_if_missing = header(headers, "x-only-if-missing").as_deref() == Some("true");
     let meta = FileMeta {
         // 前端用 encodeURIComponent 编码，id 可以包含任意字符
         id: percent_encoding::percent_decode_str(&header(headers, "x-id").unwrap_or_default())
@@ -72,7 +73,14 @@ async fn put_from_request(
     };
     // 请求体借用自 IPC 消息，需复制一份才能移入阻塞线程
     let bytes = bytes.clone();
-    run(state, move |s| s.put_file(kind, &meta, &bytes)).await
+    run(state, move |s| {
+        if only_if_missing {
+            s.write_file(kind, &meta, &bytes, true)
+        } else {
+            s.put_file(kind, &meta, &bytes).map(|_| true)
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -82,9 +90,23 @@ pub async fn tasks_get_all(state: State<'_, StorageState>) -> Result<Response> {
         .map(Response::new)
 }
 
+/// 普通调用保存任务；导入可指定只写缺失记录，返回是否写入。
 #[tauri::command]
-pub async fn task_put(state: State<'_, StorageState>, id: String, data: String) -> Result<()> {
-    run(state, move |s| s.doc_put(TASKS, &Doc { id, data })).await
+pub async fn task_put(
+    state: State<'_, StorageState>,
+    id: String,
+    data: String,
+    only_if_missing: Option<bool>,
+) -> Result<bool> {
+    run(state, move |s| {
+        let doc = Doc { id, data };
+        if only_if_missing == Some(true) {
+            s.insert_task_if_missing(&doc)
+        } else {
+            s.doc_put(TASKS, &doc).map(|_| true)
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -117,6 +139,23 @@ pub async fn conversations_get_all(state: State<'_, StorageState>) -> Result<Res
         .map(Response::new)
 }
 
+/// 返回指定会话的原始 JSON 文本，保证旧记录的空格及字段顺序可参与并发比对。
+#[tauri::command]
+pub async fn conversations_read(state: State<'_, StorageState>, ids: Vec<String>) -> Result<Vec<Doc>> {
+    run(state, move |s| s.read_conversations(&ids)).await
+}
+
+/// 原子提交任务和会话变更；返回 false 表示读取后有其他写入，调用方应重读并合并。
+#[tauri::command]
+pub async fn conversations_commit_changes(
+    state: State<'_, StorageState>,
+    deleted_ids: Vec<String>,
+    tasks: Vec<Doc>,
+    conversations: Vec<ConversationWrite>,
+) -> Result<bool> {
+    run(state, move |s| s.commit_conversation_changes(&deleted_ids, &tasks, &conversations)).await
+}
+
 #[tauri::command]
 pub async fn conversation_put(
     state: State<'_, StorageState>,
@@ -146,8 +185,9 @@ pub async fn image_get(state: State<'_, StorageState>, id: String) -> Result<Res
         .map(|found| Response::new(encode_file(found)))
 }
 
+/// 保存原图并返回写入结果，导入时保留已有原图和元数据。
 #[tauri::command]
-pub async fn image_put(state: State<'_, StorageState>, request: Request<'_>) -> Result<()> {
+pub async fn image_put(state: State<'_, StorageState>, request: Request<'_>) -> Result<bool> {
     put_from_request(state, request, Kind::Image).await
 }
 
@@ -178,8 +218,9 @@ pub async fn thumbnail_get(state: State<'_, StorageState>, id: String) -> Result
         .map(|found| Response::new(encode_file(found)))
 }
 
+/// 保存缩略图并返回写入结果，导入时保留已有预览。
 #[tauri::command]
-pub async fn thumbnail_put(state: State<'_, StorageState>, request: Request<'_>) -> Result<()> {
+pub async fn thumbnail_put(state: State<'_, StorageState>, request: Request<'_>) -> Result<bool> {
     put_from_request(state, request, Kind::Thumbnail).await
 }
 

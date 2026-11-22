@@ -2,7 +2,7 @@ import type { AgentRound, TaskRecord } from '../types'
 import { replaceImageMentionsForApi, stripImageMentionMarkers } from './promptImageMentions'
 
 const AGENT_ROUND_IMAGE_REFERENCE_RE = /@(?:第)?(\d+)轮图(\d+)/g
-const AGENT_REF_TAG_RE = /<ref\b[^>]*\bid=(["'])(round-(\d+)-(?:image|reference)-(\d+))\1[^>]*\/?>/g
+const AGENT_REF_TAG_RE = /<(?:removed_)?ref\b[^>]*\bid\s*=\s*(["'])(round-(\d+)-(?:image|reference)-(\d+))\1[^>]*\/?>/g
 
 export function getAgentCurrentReferenceId(round: AgentRound, index: number) {
   return `round-${round.index}-reference-${index + 1}`
@@ -33,6 +33,7 @@ export function collectAgentRoundOutputImageSlots(round: AgentRound, tasks: Task
   return slots
 }
 
+/** 提取文本标注的有效及已移除引用编号，调用方按当前分支核实文件是否可用。 */
 export function extractAgentReferenceIds(text: string) {
   return Array.from(text.matchAll(AGENT_REF_TAG_RE), (match) => match[2]).filter((id): id is string => Boolean(id))
 }

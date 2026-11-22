@@ -1,14 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { TaskRecord } from '../types'
+import type { AgentConversation, TaskRecord } from '../types'
 
 const invoke = vi.hoisted(() => vi.fn())
 
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true, invoke }))
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }))
 
-import { getAllTasks, getImage, getStoredImageThumbnail, hashDataUrl, putImage, putImageThumbnail, storeImageWithSize } from './db'
+import { addImageIfMissing, addTaskIfMissing, addThumbnailIfMissing, getAllTasks, getImage, getStoredImageThumbnail, hashDataUrl, putImage, putImageThumbnail, storeImageWithSize } from './db'
 import { bytesToBase64 } from './dataUrl'
-import { commitTaskDeletion, dataUrlToPayload, putTask } from './dbTauri'
+import { applyAgentConversationChanges, commitTaskDeletion, dataUrlToPayload, mergeAgentConversationBackups, putTask } from './dbTauri'
 
 /** 按 Rust 侧的格式模拟 image_put / image_get：请求头带元数据，响应为长度前缀 + JSON + 文件内容 */
 function fakeFileBackend() {
@@ -174,12 +174,54 @@ describe('dbTauri', () => {
     await expect(putTask(task)).resolves.toBe('t1')
     expect(invoke).toHaveBeenLastCalledWith('task_put', { id: 't1', data: JSON.stringify(task) }, undefined)
 
-    await commitTaskDeletion(['t0'], [task], [{ id: 'c1' } as never])
-    expect(invoke).toHaveBeenLastCalledWith('tasks_commit_deletion', {
-      deletedIds: ['t0'],
-      tasks: [{ id: 't1', data: JSON.stringify(task) }],
-      conversations: [{ id: 'c1', data: '{"id":"c1"}' }],
+    invoke.mockResolvedValueOnce([]).mockResolvedValueOnce(true)
+    const conversation: AgentConversation = { id: 'c1', title: '合并', updatedAt: 1, createdAt: 1, rounds: [], messages: [] }
+    await commitTaskDeletion(['t0'], [task], [{ next: conversation }])
+    expect(invoke).toHaveBeenLastCalledWith('conversations_commit_changes', {
+      deletedIds: ['t0'], tasks: [{ id: 't1', data: JSON.stringify(task) }],
+      conversations: [{ id: 'c1', expected: null, next: JSON.stringify(conversation) }],
     }, undefined)
+  })
+
+  it('桌面并发保存冲突时读取最新原文再合并，保留另一窗口新增的分支', async () => {
+    const before: AgentConversation = { id: 'chat', title: '原名', createdAt: 1, updatedAt: 1, rounds: [], messages: [] }
+    const remote: AgentConversation = { ...before, updatedAt: 2, rounds: [{ id: 'new-branch', index: 1, userMessageId: 'u1', prompt: '另一窗口',
+      inputImageIds: [], outputTaskIds: [], status: 'done', error: null, createdAt: 2, finishedAt: 3 }] }
+    const next = { ...before, title: '新名', updatedAt: 3 }
+    const raw = JSON.stringify(remote, null, 2)
+    invoke.mockResolvedValueOnce([{ id: before.id, data: JSON.stringify(before) }]).mockResolvedValueOnce(false)
+      .mockResolvedValueOnce([{ id: remote.id, data: raw }]).mockResolvedValueOnce(true)
+    await applyAgentConversationChanges([{ previous: before, next }])
+    expect(invoke).toHaveBeenCalledTimes(4)
+    const patch = invoke.mock.lastCall![1].conversations[0]
+    expect(patch.expected).toBe(raw)
+    expect(JSON.parse(patch.next)).toMatchObject({ title: '新名', rounds: remote.rounds })
+  })
+
+  it('桌面合并备份仅写本次会话，保留历史分支并返回其他会话；磁盘错误直接抛出', async () => {
+    const first: AgentConversation = { id: 'one', title: '本地', createdAt: 1, updatedAt: 5, rounds: [], messages: [] }
+    const other = { ...first, id: 'other' }
+    invoke.mockResolvedValueOnce([{ id: first.id, data: JSON.stringify(first) }]).mockResolvedValueOnce(true).mockResolvedValueOnce([first, other])
+    await expect(mergeAgentConversationBackups([{ ...first, title: '旧备份', updatedAt: 1 }])).resolves.toEqual([first, other])
+    expect(invoke.mock.calls[0][1].ids).toEqual([first.id])
+    expect(invoke.mock.calls[1][1].conversations.map((item: { id: string }) => item.id)).toEqual([first.id])
+    invoke.mockRejectedValueOnce({ code: 'io', message: '磁盘失败' })
+    await expect(applyAgentConversationChanges([{ previous: first }])).rejects.toThrow('磁盘失败')
+  })
+
+  it('导入时传入仅补缺标记，并保留 Rust 返回的新增、跳过或失败结果', async () => {
+    const task = { id: 'restore-task', prompt: 'fixture' } as TaskRecord
+    invoke.mockResolvedValueOnce(false).mockResolvedValueOnce(true).mockRejectedValueOnce({ code: 'io', message: '磁盘写入失败' })
+    await expect(addTaskIfMissing(task)).resolves.toBe(false)
+    expect(invoke).toHaveBeenLastCalledWith('task_put', { id: task.id, data: JSON.stringify(task), onlyIfMissing: true }, undefined)
+    await expect(addImageIfMissing({ id: 'i', dataUrl: 'data:image/png;base64,AQ==', width: 12 })).resolves.toBe(true)
+    expect(invoke).toHaveBeenLastCalledWith('image_put', new Uint8Array([1]), { headers: {
+      'x-id': 'i', 'x-mime': 'image/png', 'x-width': '12', 'x-only-if-missing': 'true',
+    } })
+    await expect(addThumbnailIfMissing({ id: 'i', thumbnailDataUrl: 'data:image/webp;base64,Ag==', thumbnailVersion: 2 })).rejects.toThrow('磁盘写入失败')
+    expect(invoke).toHaveBeenLastCalledWith('thumbnail_put', new Uint8Array([2]), { headers: {
+      'x-id': 'i', 'x-mime': 'image/webp', 'x-thumbnail-version': '2', 'x-only-if-missing': 'true',
+    } })
   })
 
   it('storeImageWithSize 经门面写入客户端存储', async () => {

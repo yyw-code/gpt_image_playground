@@ -3,6 +3,7 @@ import { create } from 'zustand'
 import { createJSONStorage, persist } from 'zustand/middleware'
 import type {
   AgentConversation,
+  AgentConversationChange,
   AgentInputDraft,
   AgentMessage,
   AgentRound,
@@ -33,14 +34,17 @@ import { isSiteApiProfile } from './lib/siteProfiles'
 import { dismissAllTooltips } from './lib/tooltipDismiss'
 import { getTaskPromptText, remapImageMentionsForOrder, replaceImageMentionsForApi, stripImageMentionMarkers } from './lib/promptImageMentions'
 import {
+  addTaskIfMissing,
+  addImageIfMissing,
+  addThumbnailIfMissing,
   getAllTasks,
   putTask as dbPutTask,
   deleteTask as dbDeleteTask,
   commitTaskDeletion,
   clearTasks as dbClearTasks,
   getAllAgentConversations,
-  putAgentConversation as dbPutAgentConversation,
-  replaceAgentConversations,
+  applyAgentConversationChanges,
+  mergeAgentConversationBackups,
   clearAgentConversations as dbClearAgentConversations,
   getImage,
   getStoredImageThumbnail,
@@ -55,7 +59,7 @@ import {
 import { callImageApi } from './lib/api'
 import { callAgentConversationTitleApi, callAgentResponsesApi, callBatchImageSingle, parseBatchImageCallArguments, type AgentApiResultImage } from './lib/agentApi'
 import { buildAgentApiInput, buildAgentContinuationInput } from './lib/agentInputBuilder'
-import { collectAgentRoundOutputImageSlots, extractAgentReferenceIds, getAgentCurrentReferenceId, getAgentGeneratedImageReferenceId } from './lib/agentImageReferences'
+import { collectAgentRoundOutputImageSlots, extractAgentReferenceIds, getAgentCurrentReferenceId, getAgentGeneratedImageReferenceId, replaceAgentPromptImageReferencesForApi } from './lib/agentImageReferences'
 import { showBrowserNotification } from './lib/browserNotification'
 import { IMAGE_FETCH_CORS_HINT } from './lib/imageApiShared'
 import { getImageOutputIssues, getImageParameterMode, usesImageAspectRatio } from './lib/imageModels'
@@ -66,6 +70,7 @@ import { orderInputImagesForMask } from './lib/mask'
 import { getImageSubmissionError, getChangedParams, normalizeParamsForSettings } from './lib/paramCompatibility'
 import { getGrokImageInputError } from './lib/grokImage'
 import { runWithConcurrency, splitBatchPrompts } from './lib/batchPrompts'
+import { addTaskReferencedImageIds, createImageReferenceCheck } from './lib/storedImageReferences'
 import { getTaskOutputSlots, mergeRetriedTaskOutputs } from './lib/taskOutputRetry'
 import { buildImageRegenerationJob } from './lib/imageRegeneration'
 import { createTransparentOutputMeta, getTransparentRequestParams, removeKeyedBackgroundFromDataUrl } from './lib/transparentImage'
@@ -76,18 +81,20 @@ import { hasActiveDataOperations, isCustomRecoverableTask, isFalRecoverableTask 
 import { formatExportFileTime } from './lib/exportFileName'
 import { buildExportZip, createExportBlob, getExportZipPlan, MAX_EXPORT_ZIP_BYTES, readExportZip, readExportZipFileAsDataUrl, readExportZipManifest } from './lib/exportZip'
 import { getExportImageSizes, readExportImages } from './lib/exportImages'
-import { deleteAgentRoundFromConversation, getActiveAgentRounds, getAgentRoundPath, normalizeAgentConversations, remapAgentRoundMentionsForPathChange, uniqueIds } from './lib/agentConversationState'
+import { deleteAgentRoundFromConversation, getActiveAgentRounds, getAgentRoundPath, hasSavedAgentRoundImages, normalizeAgentConversations, remapAgentRoundMentionsForPathChange, uniqueIds } from './lib/agentConversationState'
 import { canonicalizeBatchFunctionCallArguments, countResponseToolCalls, createReadyAgentRecoveredToolState, getAgentFunctionOutputCallIds, getAgentRecoveredFailureError, getAgentRecoveredToolCallCount, getPersistableAgentConversations, getPersistableRawResponsePayload, mergeResponseOutputItems, scrubResponseOutputForDeletedAgentTasks, scrubTaskRawResponsePayloadForDeletedTasks } from './lib/agentResponseState'
 import { cleanStaleAgentInputDrafts, clearInputDraftState, isEmptyAgentInputDraft, normalizeAgentInputDrafts, remapAgentInputDraftMentionsForPathChange, restoreAgentInputDraftState, restoreGalleryInputDraftState, saveActiveAgentInputDrafts, saveGalleryInputDraft, syncActiveInputDraft, updateInputDraftImages } from './lib/inputDraftState'
 import { ALL_FAVORITES_COLLECTION_ID, DEFAULT_FAVORITE_COLLECTION_ID, createDefaultFavoriteCollection, deleteFavoriteCollectionState, ensureDefaultFavoriteCollection, getTaskFavoriteCollectionIds, mergeFavoriteCollections, normalizeFavoriteCollectionIds, normalizeFavoriteCollectionName, normalizeFavoriteCollections, normalizeFavoritePatch, normalizeLoadedFavoriteState, resolveDefaultFavoriteCollectionId, sameFavoriteCollectionIds } from './lib/favoriteState'
-import { createPersistedState, mergePersistedAgentConversations, migratePersistedState, normalizePersistedState } from './lib/persistedState'
-import { addImageSizeParam, createTaskDonePatch, createTaskErrorPatch, deriveAgentImageActualParams, deriveGalleryActualParams, firstActualParams, hasActualParams, hasActualSizeParam, mapActualParamsByImage, mapRevisedPromptsByImage, markInterruptedOpenAIRunningTasks } from './lib/taskState'
+import { mergeAgentConversationChange } from './lib/agentConversationChanges'
+import { createPersistedState, migratePersistedState, normalizePersistedState } from './lib/persistedState'
+import { addImageSizeParam, createTaskDonePatch, createTaskErrorPatch, deriveAgentImageActualParams, deriveGalleryActualParams, firstActualParams, mapActualParamsByImage, mapRevisedPromptsByImage, markInterruptedOpenAIRunningTasks } from './lib/taskState'
 import { getRequestedImageAspectRatio, stripInjectedCodexCliSizePrompt, stripInjectedImageAspectRatioPrompt } from './lib/size'
 import { apiFetch, FetchConnectError, isTauri } from './lib/platform'
 import { pickSaveDir, saveFile, saveFileToDir, type SaveOptions } from './lib/saveFile'
 import { endDataProgress, setDataProgressCancelable, startDataProgress, updateDataProgress } from './lib/dataProgress'
 import { throwIfAborted } from './lib/serverSentEvents'
-import { tauriStorage } from './lib/tauriStorage'
+import { flushTauriStorage, tauriStorage } from './lib/tauriStorage'
+import { getGalleryTaskOwner, getLiveGalleryTaskIds } from './lib/galleryTaskOwner'
 import { mergeGalleryGroups, moveGalleryGroupTasks, UNGROUPED_GALLERY_ID } from './lib/galleryGroups'
 
 const FAL_RECOVERY_POLL_MS = 10_000
@@ -99,6 +106,8 @@ const openAIWatchdogTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const taskExecutions = new Map<string, symbol>()
 const taskQueueControllers = new Map<string, AbortController>()
 const agentRoundControllers = new Map<string, AbortController>()
+// 轮次需在原图与遮罩就绪后登记，准备期间按会话阻止重复发送或重试。
+const preparingAgentConversations = new Set<string>()
 const agentRecoveryContinuations = new Set<string>()
 const deletedActiveAgentTasks = new Map<string, { task: TaskRecord; controller: AbortController }>()
 let agentConversationPersistenceReady = false
@@ -223,23 +232,6 @@ function maybeOpenSupportPrompt(previousTasks: TaskRecord[], nextTasks: TaskReco
   }
 }
 
-function mergeImportedAgentConversations(current: AgentConversation[], imported: AgentConversation[]) {
-  const merged = [...current]
-  const indexes = new Map(merged.map((conversation, index) => [conversation.id, index]))
-
-  for (const conversation of imported) {
-    const index = indexes.get(conversation.id)
-    if (index == null) {
-      indexes.set(conversation.id, merged.length)
-      merged.push(conversation)
-    } else {
-      merged[index] = conversation
-    }
-  }
-
-  return merged
-}
-
 function createAgentConversation(now = Date.now()): AgentConversation {
   return {
     id: genId(),
@@ -276,12 +268,39 @@ export function getPersistedState(state: AppState) {
   return createPersistedState(state, agentConversationMigrationPending && !agentConversationPersistenceReady)
 }
 
-async function replaceStoredAgentConversations(conversations: AgentConversation[]) {
-  await replaceAgentConversations(conversations.map(getPersistableAgentConversation))
+/** 按对象身份找出当前操作实际修改的会话，保留修改前后的快照供数据库事务合并。 */
+function getAgentConversationChanges(previous: AgentConversation[], next: AgentConversation[]): AgentConversationChange[] {
+  if (next === previous) return []
+  const remaining = new Map(previous.map((conversation) => [conversation.id, conversation]))
+  const changes: AgentConversationChange[] = []
+  for (const conversation of next) {
+    const before = remaining.get(conversation.id)
+    remaining.delete(conversation.id)
+    if (before !== conversation) changes.push({ previous: before, next: conversation })
+  }
+  for (const before of remaining.values()) changes.push({ previous: before })
+  return changes
 }
 
-function getPersistableAgentConversation(conversation: AgentConversation): AgentConversation {
-  return getPersistableAgentConversations([conversation])[0]!
+/** 写盘前剥离响应中的图片字节，原图由图片仓持久化。 */
+function getPersistableConversationChanges(changes: AgentConversationChange[]): AgentConversationChange[] {
+  return changes.map(({ previous, next }) => ({
+    previous: previous && getPersistableAgentConversations([previous])[0],
+    next: next && getPersistableAgentConversations([next])[0],
+  }))
+}
+
+/** 读取或导入期间仍可编辑会话；将本页期间的改动叠加到数据库返回的最新记录。 */
+function restoreAgentConversationChanges(stored: AgentConversation[], previous: AgentConversation[], current: AgentConversation[]) {
+  if (previous === current) return stored
+  const rows = new Map(stored.map((conversation) => [conversation.id, conversation]))
+  for (const change of getAgentConversationChanges(previous, current)) {
+    const id = (change.next ?? change.previous)!.id
+    const merged = mergeAgentConversationChange(rows.get(id), change)
+    if (merged) rows.set(id, merged)
+    else rows.delete(id)
+  }
+  return Array.from(rows.values())
 }
 
 /** 合并历史设置与分组，重载时重置弹窗和当前筛选，不替换数据库中的任务。 */
@@ -493,50 +512,23 @@ interface AppState {
   setConfirmDialog: (d: AppState['confirmDialog']) => void
 }
 
-/** 检查任务、输入及独立编辑草稿的图片引用，防止清理仍被使用的本地图片。 */
-function isImageReferencedByState(state: AppState, imageId: string) {
-  if (state.imageRegeneration?.annotation?.image.id === imageId || state.imageRegeneration?.targets.some((target) => target.imageId === imageId)) return true
-  if (state.inputImages.some((img) => img.id === imageId)) return true
-  if (state.galleryInputDraft?.inputImages.some((img) => img.id === imageId)) return true
-  if (Object.values(state.agentInputDrafts).some((draft) => draft.inputImages.some((img) => img.id === imageId))) return true
-  if (state.tasks.some((task) =>
-    task.inputImageIds.includes(imageId) ||
-    task.outputImages.includes(imageId) ||
-    task.transparentOriginalImages?.includes(imageId) ||
-    task.streamPartialImageIds?.includes(imageId) ||
-    task.maskTargetImageId === imageId ||
-    task.maskImageId === imageId
-  )) return true
-  return state.agentConversations.some((conversation) =>
-    conversation.rounds.some((round) =>
-      round.inputImageIds.includes(imageId) ||
-      round.maskTargetImageId === imageId ||
-      round.maskImageId === imageId
-    ) ||
-    conversation.messages.some((message) =>
-      message.inputImageIds?.includes(imageId) ||
-      message.maskTargetImageId === imageId ||
-      message.maskImageId === imageId
-    ),
-  )
-}
-
+/** 替换参考图后复核所有本地引用，清理失败时继续保留编辑结果。 */
 export async function deleteImageIfUnreferenced(imageId: string) {
-  if (isImageReferencedByState(useStore.getState(), imageId)) return
   try {
-    await deleteStoredImageIfUnreferenced(imageId)
+    await deleteStoredImageIfUnreferenced(imageId, createImageReferenceCheck(useStore.getState))
   } catch {
     // 清理是内存/存储优化，失败不影响替换结果。
   }
 }
 
-async function deleteStoredImageIfUnreferenced(imageId: string) {
-  if (isImageReferencedByState(useStore.getState(), imageId)) return
+/** 删除无引用原图和缩略图；复查异步窗口内新增的引用，必要时恢复两条记录。 */
+async function deleteStoredImageIfUnreferenced(imageId: string, isReferenced: (id: string) => boolean) {
+  if (isReferenced(imageId)) return
   const [image, thumbnail] = await Promise.all([getImage(imageId), getStoredImageThumbnail(imageId)])
-  if (isImageReferencedByState(useStore.getState(), imageId)) return
+  if (isReferenced(imageId)) return
 
   await deleteImage(imageId)
-  if (!isImageReferencedByState(useStore.getState(), imageId)) {
+  if (!isReferenced(imageId)) {
     deleteImageCacheEntry(imageId)
     return
   }
@@ -1115,35 +1107,39 @@ export const useStore = create<AppState>()(
 )
 
 let lastStoredAgentConversations = useStore.getState().agentConversations
-let agentConversationPersistRunning = false
-let agentConversationPersistQueued = false
+let agentConversationWrite: Promise<void> | null = null
 
-async function flushAgentConversationsToIndexedDB() {
-  if (agentConversationPersistRunning) {
-    agentConversationPersistQueued = true
+/** 顺序写入本页实际编辑的记录；失败保留基准以供重试，后台连续生成的变更合并到下一次事务。 */
+async function flushAgentConversationsToIndexedDB(): Promise<void> {
+  if (agentConversationWrite) {
+    await agentConversationWrite
+    if (lastStoredAgentConversations !== useStore.getState().agentConversations) await flushAgentConversationsToIndexedDB()
     return
   }
-
-  agentConversationPersistRunning = true
+  if (lastStoredAgentConversations === useStore.getState().agentConversations) return
+  /** 同一批只持有一个写入事务，将写盘过程中收到的后续编辑接续提交。 */
+  const save = async () => {
+    while (lastStoredAgentConversations !== useStore.getState().agentConversations) {
+      const previous = lastStoredAgentConversations
+      const next = useStore.getState().agentConversations
+      const changes = getAgentConversationChanges(previous, next)
+      if (changes.length) await applyAgentConversationChanges(getPersistableConversationChanges(changes))
+      // 读取和导入可以在写盘期间收到新的数据库基准。
+      if (lastStoredAgentConversations === previous) lastStoredAgentConversations = next
+    }
+  }
+  const write = save()
+  agentConversationWrite = write
   try {
-    do {
-      agentConversationPersistQueued = false
-      const conversations = useStore.getState().agentConversations
-      await replaceStoredAgentConversations(conversations)
-      lastStoredAgentConversations = conversations
-    } while (agentConversationPersistQueued || useStore.getState().agentConversations !== lastStoredAgentConversations)
+    await write
   } finally {
-    agentConversationPersistRunning = false
+    if (agentConversationWrite === write) agentConversationWrite = null
   }
 }
 
-useStore.subscribe((state) => {
-  if (state.agentConversations === lastStoredAgentConversations) return
-  if (!agentConversationPersistenceReady) {
-    agentConversationPersistQueued = true
-    return
-  }
-  void flushAgentConversationsToIndexedDB()
+useStore.subscribe((state, previous) => {
+  if (!agentConversationPersistenceReady || state.agentConversations === previous.agentConversations || state.agentConversations === lastStoredAgentConversations) return
+  void flushAgentConversationsToIndexedDB().catch((err) => console.warn('保存 Agent 会话失败', err))
 })
 
 // ===== Actions =====
@@ -1499,22 +1495,24 @@ function scheduleCustomRecovery(taskId: string, delayMs = CUSTOM_RECOVERY_POLL_M
   customRecoveryTimers.set(taskId, timer)
 }
 
-async function readImageSizeParam(dataUrl: string): Promise<Partial<TaskParams> | undefined> {
+/** 优先使用存储时实测的像素，缺少尺寸才解码原图；加载失败或超时返回未验证。 */
+async function readImageDimensions(dataUrl: string, stored?: { width?: number; height?: number }): Promise<{ width: number; height: number } | undefined> {
+  if (stored?.width && stored.height) return { width: stored.width, height: stored.height }
   if (typeof Image === 'undefined') return undefined
 
   return new Promise((resolve) => {
     let settled = false
     const image = new Image()
-    const finish = (params: Partial<TaskParams> | undefined) => {
+    const finish = (size: { width: number; height: number } | undefined) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      resolve(params)
+      resolve(size)
     }
     const timer = setTimeout(() => finish(undefined), 2000)
     image.onload = () => {
       if (image.naturalWidth > 0 && image.naturalHeight > 0) {
-        finish({ size: `${image.naturalWidth}x${image.naturalHeight}` })
+        finish({ width: image.naturalWidth, height: image.naturalHeight })
       } else {
         finish(undefined)
       }
@@ -1522,33 +1520,21 @@ async function readImageSizeParam(dataUrl: string): Promise<Partial<TaskParams> 
     image.onerror = () => finish(undefined)
     image.src = dataUrl
     if (image.complete && image.naturalWidth > 0 && image.naturalHeight > 0) {
-      finish({ size: `${image.naturalWidth}x${image.naturalHeight}` })
+      finish({ width: image.naturalWidth, height: image.naturalHeight })
     }
   })
 }
 
-async function readImageSizeParamsList(images: string[]): Promise<Array<Partial<TaskParams> | undefined>> {
-  return Promise.all(images.map((image) => readImageSizeParam(image)))
-}
-
-/** 优先使用解码后的实测宽高，避免把接口声明或请求尺寸当作实际输出。 */
+/** 逐图合并接口回显与原图宽高；仅在存储未能测量时重新解码，失败则保留未验证状态。 */
 async function resolveImageSizeParamsList(
   images: string[],
   preferred?: Array<Partial<TaskParams> | undefined>,
   sizes?: Array<{ width?: number; height?: number } | undefined>,
 ): Promise<Array<Partial<TaskParams> | undefined>> {
-  const withStoredSizes = images.map((_, index) => sizes?.[index]?.width && sizes[index]?.height ? { ...preferred?.[index], size: `${sizes[index]!.width}x${sizes[index]!.height}` } : addImageSizeParam(preferred?.[index], sizes?.[index]))
-  if (withStoredSizes.every(hasActualSizeParam)) {
-    return withStoredSizes
-  }
-  const fallback = await readImageSizeParamsList(images)
-  return images.map((_, index) => {
-    const params = withStoredSizes[index]
-    const fallbackParams = fallback[index]
-    if (hasActualSizeParam(params)) return params
-    if (fallbackParams?.size) return { ...(params ?? {}), size: fallbackParams.size }
-    return hasActualParams(params) ? params : fallbackParams
-  })
+  return Promise.all(images.map(async (dataUrl, index) => {
+    const size = await readImageDimensions(dataUrl, sizes?.[index])
+    return addImageSizeParam(preferred?.[index], size)
+  }))
 }
 
 async function completeRecoveredFalTask(task: TaskRecord, result: Awaited<ReturnType<typeof getFalQueuedImageResult>>) {
@@ -1613,18 +1599,28 @@ async function recoverFalTask(taskId: string) {
   }
 }
 
-/** 初始化：从 IndexedDB 加载任务，按需恢复输入图片，并清理孤立图片 */
+/** 恢复任务、会话和草稿并补全缩略图；网页刷新期间保留其他标签可能仍在关联的图片。 */
 export async function initStore() {
-  const legacyAgentConversations = normalizeAgentConversations(useStore.getState().agentConversations)
+  const initialConversations = useStore.getState().agentConversations
+  const migrateLegacy = agentConversationMigrationPending
+  if (migrateLegacy && initialConversations.length) {
+    await mergeAgentConversationBackups(getPersistableAgentConversations(initialConversations))
+  }
+  await flushAgentConversationsToIndexedDB()
+  // 启动仅枚举图片编号，桌面端也只清理开始读取任务前就存在的候选。
+  const imageIds = await getAllImageIds().catch(() => {
+    console.warn('无法列出本地图片，跳过本次启动图片维护')
+    return []
+  })
   const storedTasks = await getAllTasks()
   const storedAgentConversations = normalizeAgentConversations(await getAllAgentConversations())
-  let loadedAgentConversations = mergePersistedAgentConversations(storedAgentConversations, legacyAgentConversations)
-  const currentAgentConversations = normalizeAgentConversations(useStore.getState().agentConversations)
-  loadedAgentConversations = mergePersistedAgentConversations(loadedAgentConversations, currentAgentConversations)
+  storedAgentConversations.sort((a, b) => a.createdAt - b.createdAt)
+  const loadedAgentConversations = restoreAgentConversationChanges(storedAgentConversations, initialConversations, useStore.getState().agentConversations)
+  lastStoredAgentConversations = storedAgentConversations
   const activeAgentConversationId = useStore.getState().activeAgentConversationId && loadedAgentConversations.some((conversation) => conversation.id === useStore.getState().activeAgentConversationId)
     ? useStore.getState().activeAgentConversationId
     : loadedAgentConversations[0]?.id ?? null
-  if (loadedAgentConversations.length > 0 || legacyAgentConversations.length > 0) {
+  if (loadedAgentConversations.length || initialConversations.length) {
     useStore.setState((state) => {
       const agentInputDrafts = cleanStaleAgentInputDrafts(
         normalizeAgentInputDrafts(state.agentInputDrafts, loadedAgentConversations),
@@ -1638,20 +1634,18 @@ export async function initStore() {
         ...(state.appMode === 'agent' ? restoreAgentInputDraftState(agentInputDrafts, activeAgentConversationId) : {}),
       }
     })
-    await replaceStoredAgentConversations(loadedAgentConversations)
   } else {
-    useStore.setState({ agentConversationsLoaded: true })
+    useStore.setState({ agentConversations: loadedAgentConversations, agentConversationsLoaded: true })
   }
   const shouldRewritePersistedLocalState = agentConversationMigrationPending
   agentConversationPersistenceReady = true
   agentConversationMigrationPending = false
-  if (agentConversationPersistQueued || useStore.getState().agentConversations !== lastStoredAgentConversations) {
-    await flushAgentConversationsToIndexedDB()
-  }
+  await flushAgentConversationsToIndexedDB()
   if (shouldRewritePersistedLocalState) {
     useStore.setState({})
   }
-  const { tasks: markedTasks, interruptedTasks } = markInterruptedOpenAIRunningTasks(storedTasks, Date.now())
+  const liveTaskIds = await getLiveGalleryTaskIds(storedTasks)
+  const { tasks: markedTasks, interruptedTasks } = markInterruptedOpenAIRunningTasks(storedTasks, Date.now(), liveTaskIds)
   const interruptedTaskIds = new Set(interruptedTasks.map((task) => task.id))
   const favoriteState = useStore.getState()
   const normalizedFavorites = normalizeLoadedFavoriteState(markedTasks.map(getPersistableTask), favoriteState.favoriteCollections, favoriteState.defaultFavoriteCollectionId)
@@ -1663,7 +1657,7 @@ export async function initStore() {
     useStore.getState().setDefaultFavoriteCollectionId(normalizedFavorites.defaultFavoriteCollectionId)
   }
   await Promise.all(tasks
-    .filter((task, index) => normalizedFavorites.changed || interruptedTaskIds.has(task.id) || task.rawResponsePayload !== markedTasks[index]?.rawResponsePayload || task.apiProvider !== markedTasks[index]?.apiProvider)
+    .filter((task, index) => !liveTaskIds.has(task.id) && (task !== markedTasks[index] || interruptedTaskIds.has(task.id)))
     .map((task) => putTask(task)))
   useStore.getState().setTasks(tasks)
   showSupportPromptForExistingLocalData(tasks)
@@ -1673,43 +1667,21 @@ export async function initStore() {
     if (isCustomRecoverableTask(task)) scheduleCustomRecovery(task.id, 0)
   }
 
-  // 收集所有任务引用的图片 id
-  const referencedIds = new Set<string>()
-  const state = useStore.getState()
-  const persistedInputImages = state.inputImages
-  const galleryInputDraft = state.galleryInputDraft
-  const agentConversations = state.agentConversations
-  const agentInputDrafts = state.agentInputDrafts
-  for (const img of persistedInputImages) referencedIds.add(img.id)
-  if (galleryInputDraft) {
-    for (const img of galleryInputDraft.inputImages) referencedIds.add(img.id)
-  }
-  for (const draft of Object.values(agentInputDrafts)) {
-    for (const img of draft.inputImages) referencedIds.add(img.id)
-  }
-  for (const conversation of agentConversations) {
-    for (const round of conversation.rounds) {
-      for (const id of round.inputImageIds) referencedIds.add(id)
-    }
-  }
-  for (const t of tasks) {
-    addTaskReferencedImageIds(referencedIds, t)
-  }
-
-  // 只枚举 key 清理孤立图片，避免启动时把所有 4K 原图读进内存。
-  const imageIds = await getAllImageIds()
+  const isReferenced = createImageReferenceCheck(useStore.getState)
   const referencedImageIds: string[] = []
-  for (const imgId of imageIds) {
-    if (referencedIds.has(imgId)) {
-      referencedImageIds.push(imgId)
-    } else {
-      await deleteImage(imgId)
-    }
+  for (const id of imageIds) {
+    // 网页共用 IndexedDB，另一标签可能刚存图、尚未写入任务。真正的孤图留到用户清空数据时释放。
+    if (isTauri && !isReferenced(id)) await deleteStoredImageIfUnreferenced(id, isReferenced)
+    if (isReferenced(id)) referencedImageIds.push(id)
   }
   void scheduleMissingThumbnailBackfill(referencedImageIds)
   // 网页版旧数据的原图和缩略图以 dataUrl 字符串保存，首屏加载后在后台逐条转成 Blob
   if (!isTauri) setTimeout(() => void migrateImagesToBlob(), 2_000)
 
+  const state = useStore.getState()
+  const persistedInputImages = state.inputImages
+  const galleryInputDraft = state.galleryInputDraft
+  const agentInputDrafts = state.agentInputDrafts
   const restoredInputImages: InputImage[] = []
   for (const img of persistedInputImages) {
     if (img.dataUrl) {
@@ -1804,7 +1776,7 @@ export async function initStore() {
   }
 }
 
-/** 校验图片能力并快照配置归属、图片工具模型及参数模式后提交任务，批量执行不受后续页面选择影响。 */
+/** 按提交时的草稿和配置保存画廊任务，写盘成功后发送；草稿已改变或无法保存时保留输入。 */
 export async function submitTask(options: { allowFullMask?: boolean; useCurrentApiProfileWhenReusedMissing?: boolean } = {}, submissionState = useStore.getState()) {
   const { settings, prompt, inputImages, maskDraft, params, reusedTaskApiProfileId, reusedTaskApiProfileScope, reusedTaskApiProfileName, reusedTaskApiProfileMissing, reusedTaskApiModel, showToast, setConfirmDialog } =
     submissionState
@@ -1816,9 +1788,7 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
   if (normalizedSettings.reuseTaskApiProfileTemporarily && (reusedTaskApiProfileId || reusedTaskApiProfileMissing)) {
     const reusedProfile = getReusedTaskApiProfile(normalizedSettings, reusedTaskApiProfileId, reusedTaskApiModel, reusedTaskApiProfileScope)
     if (!reusedProfile) {
-      if (options.useCurrentApiProfileWhenReusedMissing) {
-        useStore.getState().setReusedTaskApiProfile(null)
-      } else {
+      if (!options.useCurrentApiProfileWhenReusedMissing) {
         setConfirmDialog({
           title: '找不到 API 配置',
           message: `找不到复用任务所使用的 API 配置「${reusedTaskApiProfileName || '未知配置'}」，要使用当前的 API 配置「${activeProfile.name}」提交任务吗？`,
@@ -1889,7 +1859,7 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
       cacheImage(maskImageId, maskDraft.maskDataUrl)
       maskTargetImageId = maskDraft.targetImageId
     } catch (err) {
-      if (!inputImages.some((img) => img.id === maskDraft.targetImageId)) {
+      if (useStore.getState().maskDraft === maskDraft && !inputImages.some((img) => img.id === maskDraft.targetImageId)) {
         useStore.getState().clearMaskDraft()
       }
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -1916,13 +1886,16 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
     ? getTransparentRequestParams(normalizedParams)
     : { ...normalizedParams, transparent_output: false }
   const normalizedParamPatch = getChangedParams(params, taskParams)
+  let draftParams = params
   // Grok 只使用原生比例，保留草稿中 GPT 的尺寸；异步准备不能改写用户的新草稿。
   if (activeProfile.provider === 'grok') delete normalizedParamPatch.size
   if (Object.keys(normalizedParamPatch).length && useStore.getState().params === params && useStore.getState().settings === settings) {
     useStore.getState().setParams(normalizedParamPatch)
+    draftParams = useStore.getState().params
   }
 
-  /** 保存每张任务的配置、图片工具模型和参数模式后提交；不把当前页面配置用于解释后来的历史结果。 */
+  let accepted = false
+  /** 保存任务后再发起请求；写盘失败撤回新卡片，首个成功任务只清理仍属于本次提交的草稿。 */
   const startTask = async (taskPrompt: string) => {
     const transparentMeta = taskParams.transparent_output && activeProfile.transparentBackgroundMethod === 'local'
       ? createTransparentOutputMeta(taskPrompt)
@@ -1952,8 +1925,36 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
       elapsed: null,
     }
 
+    const owner = getGalleryTaskOwner()
+    if (owner) task.galleryOwnerId = await owner
     useStore.getState().setTasks([task, ...useStore.getState().tasks])
-    await putTask(task)
+    try {
+      await putTask(task)
+    } catch (err) {
+      const current = useStore.getState()
+      const staged = current.tasks.find((item) => item.id === task.id)
+      current.setTasks(current.tasks.filter((item) => item.id !== task.id))
+      // 收藏等操作可在首次写盘期间保存卡片，撤销这类并发写入，避免刷新后出现未发送的任务。
+      if (staged && staged !== task) await dbDeleteTask(task.id)
+      throw new Error(`保存任务失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (!accepted) {
+      accepted = true
+      const current = useStore.getState()
+      const sameDraft = current.appMode === submissionState.appMode && current.prompt === prompt
+        && current.params === draftParams
+        && current.inputImages === inputImages && current.maskDraft === maskDraft && current.maskEditorImageId === submissionState.maskEditorImageId
+        && current.reusedTaskApiProfileId === reusedTaskApiProfileId && current.reusedTaskApiProfileScope === reusedTaskApiProfileScope
+        && current.reusedTaskApiProfileName === reusedTaskApiProfileName && current.reusedTaskApiProfileMissing === reusedTaskApiProfileMissing
+        && current.reusedTaskApiModel === reusedTaskApiModel
+      if (sameDraft) {
+        if (settings.clearInputAfterSubmit) {
+          current.setPrompt('')
+          current.clearInputImages()
+        }
+        current.setReusedTaskApiProfile(null)
+      }
+    }
     if (batchId) batchTaskIds.add(task.id)
     // 异步调用 API
     executeTask(task.id)
@@ -1963,15 +1964,13 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
   if (batchPrompts.length) {
     useStore.getState().showToast(`已开始批量提交 ${batchPrompts.length} 条提示词`, 'success')
   } else {
-    await startTask(prompt.trim())
-    useStore.getState().showToast('任务已提交', 'success')
+    try {
+      await startTask(prompt.trim())
+      showToast('任务已提交', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
   }
-
-  if (settings.clearInputAfterSubmit) {
-    useStore.getState().setPrompt('')
-    useStore.getState().clearInputImages()
-  }
-  useStore.getState().setReusedTaskApiProfile(null)
 
   if (batchPrompts.length) {
     const limit = normalizedSettings.batchPromptMode === 'queue'
@@ -2265,38 +2264,8 @@ export function stopAgentResponse(conversationId = useStore.getState().activeAge
   useStore.getState().showToast('已停止生成', 'info')
 }
 
-function addAgentReferencedImageIds(target: Set<string>, conversations = useStore.getState().agentConversations, inputDrafts = useStore.getState().agentInputDrafts) {
-  for (const conversation of conversations) {
-    for (const round of conversation.rounds) {
-      for (const id of round.inputImageIds) target.add(id)
-      if (round.maskImageId) target.add(round.maskImageId)
-    }
-    for (const message of conversation.messages) {
-      if (message.maskImageId) target.add(message.maskImageId)
-    }
-  }
-  for (const draft of Object.values(inputDrafts)) {
-    for (const img of draft.inputImages) target.add(img.id)
-  }
-}
-
-function addInputDraftReferencedImageIds(target: Set<string>, draft: AgentInputDraft | null) {
-  if (!draft) return
-  for (const img of draft.inputImages) target.add(img.id)
-}
-
-function addTaskReferencedImageIds(target: Set<string>, task: TaskRecord) {
-  for (const id of task.inputImageIds || []) target.add(id)
-  if (task.maskImageId) target.add(task.maskImageId)
-  for (const id of task.outputImages || []) target.add(id)
-  for (const id of task.transparentOriginalImages || []) {
-    if (id) target.add(id)
-  }
-  for (const id of task.streamPartialImageIds || []) target.add(id)
-}
-
-/** 通过现有存储入口保存输出；逐张最终结果严格校验解码，失败清理本次孤立图片。 */
-async function storeTaskOutputImages(task: TaskRecord, images: string[], requireDecoded = false) {
+/** 保存画廊或恢复任务的最终原图，逐张验证可解码性；失败时清理此次尚未引用的图片。 */
+async function storeTaskOutputImages(task: TaskRecord, images: string[]) {
   const outputIds: string[] = []
   const outputDataUrls: string[] = []
   const outputImageSizes: Array<{ width?: number; height?: number }> = []
@@ -2307,7 +2276,7 @@ async function storeTaskOutputImages(task: TaskRecord, images: string[], require
     for (const dataUrl of images) {
       let outputDataUrl = dataUrl
       if (task.transparentOutput) {
-        const original = await storeImageWithSize(dataUrl, 'generated', requireDecoded)
+        const original = await storeImageWithSize(dataUrl, 'generated', true)
         storedImageIds.push(original.id)
         cacheImage(original.id, dataUrl)
 
@@ -2326,7 +2295,7 @@ async function storeTaskOutputImages(task: TaskRecord, images: string[], require
         }
       }
 
-      const stored = await storeImageWithSize(outputDataUrl, 'generated', requireDecoded)
+      const stored = await storeImageWithSize(outputDataUrl, 'generated', true)
       storedImageIds.push(stored.id)
       cacheImage(stored.id, outputDataUrl)
       outputIds.push(stored.id)
@@ -2346,20 +2315,11 @@ async function storeTaskOutputImages(task: TaskRecord, images: string[], require
   }
 }
 
+/** 只检查本次产生的候选图片，保留被任意现存任务、会话或草稿引用的原图和缩略图。 */
 async function deleteUnreferencedImageIds(imageIds: Iterable<string>) {
-  const candidates = Array.from(new Set(Array.from(imageIds).filter(Boolean)))
-  if (candidates.length === 0) return
-
-  const { tasks, inputImages, galleryInputDraft } = useStore.getState()
-  const stillUsed = new Set<string>()
-  for (const task of tasks) addTaskReferencedImageIds(stillUsed, task)
-  addAgentReferencedImageIds(stillUsed)
-  addInputDraftReferencedImageIds(stillUsed, galleryInputDraft)
-  for (const img of inputImages) stillUsed.add(img.id)
-
-  for (const imgId of candidates) {
-    if (stillUsed.has(imgId)) continue
-    await deleteStoredImageIfUnreferenced(imgId)
+  const isReferenced = createImageReferenceCheck(useStore.getState)
+  for (const id of new Set(imageIds)) {
+    if (id) await deleteStoredImageIfUnreferenced(id, isReferenced)
   }
 }
 
@@ -2391,6 +2351,7 @@ async function readAgentImageDataUrls(ids: string[]) {
   return dataUrls
 }
 
+/** 清理响应中已删除的图片并保留会话的前后差异，便于与任务删除在同一事务提交。 */
 function scrubAgentOutputPayloadsForDeletedTasks(deletedTasks: TaskRecord[]) {
   const deletedByRound = new Map<string, TaskRecord[]>()
   const affectedConversationIds = new Set<string>()
@@ -2400,10 +2361,10 @@ function scrubAgentOutputPayloadsForDeletedTasks(deletedTasks: TaskRecord[]) {
     deletedByRound.set(key, [...(deletedByRound.get(key) ?? []), task])
     affectedConversationIds.add(task.agentConversationId)
   }
-  if (deletedByRound.size === 0) return { updatedTasks: [], updatedConversations: [] }
+  if (deletedByRound.size === 0) return { updatedTasks: [], conversationChanges: [] }
 
   const updatedTasks: TaskRecord[] = []
-  const updatedConversations: AgentConversation[] = []
+  const conversationChanges: AgentConversationChange[] = []
   useStore.setState((state) => {
     const tasksByRound = new Map<string, TaskRecord[]>()
     for (const task of [...state.tasks, ...deletedTasks]) {
@@ -2431,7 +2392,7 @@ function scrubAgentOutputPayloadsForDeletedTasks(deletedTasks: TaskRecord[]) {
       if (!changed) return conversation
       conversationsChanged = true
       const updated = { ...conversation, rounds }
-      updatedConversations.push(updated)
+      conversationChanges.push({ previous: conversation, next: updated })
       return updated
     })
     const tasks = state.tasks.map((task) => {
@@ -2452,12 +2413,13 @@ function scrubAgentOutputPayloadsForDeletedTasks(deletedTasks: TaskRecord[]) {
       ...(updatedTasks.length > 0 ? { tasks } : {}),
     }
   })
-  return { updatedTasks, updatedConversations }
+  return { updatedTasks, conversationChanges }
 }
 
+/** 原子提交任务删除与本页会话改动；事务失败时逐项降级，仍按差异写入会话。 */
 async function persistTaskDeletionCleanup(deletedTaskIds: string[], cleanup: ReturnType<typeof scrubAgentOutputPayloadsForDeletedTasks>) {
   const tasks = cleanup.updatedTasks.map(getPersistableTask)
-  const conversations = cleanup.updatedConversations.map(getPersistableAgentConversation)
+  const conversations = getPersistableConversationChanges(cleanup.conversationChanges)
   try {
     await commitTaskDeletion(deletedTaskIds, tasks, conversations)
   } catch (err) {
@@ -2465,7 +2427,7 @@ async function persistTaskDeletionCleanup(deletedTaskIds: string[], cleanup: Ret
     await Promise.all([
       ...deletedTaskIds.map((taskId) => dbDeleteTask(taskId)),
       ...tasks.map((task) => dbPutTask(task)),
-      ...conversations.map((conversation) => dbPutAgentConversation(conversation)),
+      ...(conversations.length ? [applyAgentConversationChanges(conversations)] : []),
     ])
   }
 }
@@ -2576,7 +2538,7 @@ async function continueRecoveredAgentRound(taskId: string) {
   }
 }
 
-/** 提交 Agent 消息；先验证混合模式图片配置，失败时保留草稿且不创建会话或写入图片。 */
+/** 提交 Agent 消息并异步执行轮次；同一会话准备图片期间只接受一次提交，保存失败时保留草稿。 */
 export async function submitAgentMessage() {
   const state = useStore.getState()
   const { settings, prompt, inputImages, maskDraft, params, showToast } = state
@@ -2607,8 +2569,15 @@ export async function submitAgentMessage() {
     return
   }
 
+  const imageRequestSettings = createSettingsForApiProfile(normalizedSettings, imageProfile)
+  const imageParams = { ...params, n: DEFAULT_PARAMS.n, transparent_output: false }
+  const parameterError = getImageSubmissionError(imageParams, imageRequestSettings)
+  if (parameterError) {
+    showToast(parameterError, 'error')
+    return
+  }
   const conversation = getActiveAgentConversation()
-  if (conversation.rounds.some((round) => round.status === 'running')) {
+  if (preparingAgentConversations.has(conversation.id) || conversation.rounds.some((round) => round.status === 'running')) {
     showToast('请等待生成完成，或先停止生成', 'info')
     return
   }
@@ -2617,30 +2586,31 @@ export async function submitAgentMessage() {
   let maskImageId: string | null = null
   let maskTargetImageId: string | null = null
 
-  if (maskDraft) {
-    try {
+  preparingAgentConversations.add(conversation.id)
+  try {
+    if (maskDraft) {
       orderedInputImages = orderInputImagesForMask(inputImages, maskDraft.targetImageId)
       await validateMaskMatchesImage(maskDraft.maskDataUrl, orderedInputImages[0].dataUrl)
       maskImageId = await storeImage(maskDraft.maskDataUrl, 'mask')
       cacheImage(maskImageId, maskDraft.maskDataUrl)
       maskTargetImageId = maskDraft.targetImageId
-    } catch (err) {
-      if (!inputImages.some((img) => img.id === maskDraft.targetImageId)) {
-        state.clearMaskDraft()
-      }
-      showToast(err instanceof Error ? err.message : String(err), 'error')
-      return
     }
+    for (const image of orderedInputImages) {
+      await storeImage(image.dataUrl)
+    }
+  } catch (err) {
+    if (maskDraft && !inputImages.some((img) => img.id === maskDraft.targetImageId) && useStore.getState().activeAgentConversationId === conversation.id) {
+      state.clearMaskDraft()
+    }
+    showToast(err instanceof Error ? err.message : String(err), 'error')
+    return
+  } finally {
+    preparingAgentConversations.delete(conversation.id)
   }
 
   const inputImageIds = uniqueIds(orderedInputImages.map((image) => image.id))
 
-  for (const image of orderedInputImages) {
-    await storeImage(image.dataUrl)
-  }
-
   const requestSettings = createSettingsForApiProfile(normalizedSettings, activeProfile)
-  const imageRequestSettings = createSettingsForApiProfile(normalizedSettings, imageProfile)
   const now = Date.now()
   const editingRound = state.agentEditingRoundId
     ? conversation.rounds.find((item) => item.id === state.agentEditingRoundId) ?? null
@@ -2655,8 +2625,10 @@ export async function submitAgentMessage() {
   const editingRoundHasChildren = editingRound
     ? conversation.rounds.some((round) => (round.parentRoundId ?? null) === editingRound.id)
     : false
+  // 部分失败也可能已经保存图片。编辑这类轮次时创建分支，保留原回复的图片引用。
+  const editingRoundHasSavedImages = editingRound && hasSavedAgentRoundImages(editingRound, state.tasks)
   const shouldAppendToEditingRound = Boolean(
-    editingRound && !editingRoundHasChildren && (!editingRoundHasAssistantMessage || editingRoundHasErrorAssistantMessage),
+    editingRound && !editingRoundHasChildren && !editingRoundHasSavedImages && (!editingRoundHasAssistantMessage || editingRoundHasErrorAssistantMessage),
   )
   const roundId = shouldAppendToEditingRound && editingRound ? editingRound.id : genId()
   const userMessageId = shouldAppendToEditingRound && editingRound ? editingRound.userMessageId : genId()
@@ -2664,11 +2636,7 @@ export async function submitAgentMessage() {
   const activeLeafId = activeRounds[activeRounds.length - 1]?.id ?? null
   const parentRoundId = editingRound ? editingRound.parentRoundId ?? null : activeLeafId
   const parentPath = parentRoundId ? getAgentRoundPath(conversation, parentRoundId) : []
-  const normalizedParams = {
-    ...normalizeParamsForSettings(params, imageRequestSettings, { hasInputImages: inputImageIds.length > 0 }),
-    n: DEFAULT_PARAMS.n,
-    transparent_output: false,
-  }
+  const normalizedParams = normalizeParamsForSettings(imageParams, imageRequestSettings, { hasInputImages: inputImageIds.length > 0 })
   const round: AgentRound = {
     id: roundId,
     index: shouldAppendToEditingRound && editingRound ? editingRound.index : parentPath.length + 1,
@@ -2736,6 +2704,7 @@ export async function submitAgentMessage() {
   void executeAgentRound(conversation.id, roundId, normalizedParams, requestSettings, activeProfile, imageProfile)
 }
 
+/** 重新生成指定助手轮次；会话正在准备或执行请求时拒绝重试，已有成图时创建同级分支保留原图。 */
 export async function regenerateAgentAssistantMessage(conversationId: string, roundId: string) {
   const state = useStore.getState()
   const { settings, params, showToast } = state
@@ -2761,7 +2730,7 @@ export async function regenerateAgentAssistantMessage(conversationId: string, ro
     return
   }
 
-  if (conversation.rounds.some((round) => round.status === 'running')) {
+  if (preparingAgentConversations.has(conversationId) || conversation.rounds.some((round) => round.status === 'running')) {
     showToast('请等待生成完成，或先停止生成', 'info')
     return
   }
@@ -2769,13 +2738,15 @@ export async function regenerateAgentAssistantMessage(conversationId: string, ro
   const inputImageIds = uniqueIds(sourceRound.inputImageIds)
   const requestSettings = createSettingsForApiProfile(normalizedSettings, activeProfile)
   const imageRequestSettings = createSettingsForApiProfile(normalizedSettings, imageProfile)
-  const normalizedParams = {
-    ...normalizeParamsForSettings(params, imageRequestSettings, { hasInputImages: inputImageIds.length > 0 }),
-    n: DEFAULT_PARAMS.n,
-    transparent_output: false,
+  const imageParams = { ...params, n: DEFAULT_PARAMS.n, transparent_output: false }
+  const parameterError = getImageSubmissionError(imageParams, imageRequestSettings)
+  if (parameterError) {
+    showToast(parameterError, 'error')
+    return
   }
+  const normalizedParams = normalizeParamsForSettings(imageParams, imageRequestSettings, { hasInputImages: inputImageIds.length > 0 })
   const now = Date.now()
-  if (sourceRound.status === 'error') {
+  if (sourceRound.status === 'error' && !hasSavedAgentRoundImages(sourceRound, state.tasks)) {
     const assistantMessageId = sourceRound.assistantMessageId
       ?? conversation.messages.find((message) => message.roundId === sourceRound.id && message.role === 'assistant')?.id
     updateAgentConversation(conversationId, (current) => ({
@@ -2845,7 +2816,7 @@ export async function regenerateAgentAssistantMessage(conversationId: string, ro
   void executeAgentRound(conversationId, newRoundId, normalizedParams, requestSettings, activeProfile, imageProfile)
 }
 
-/** 执行 Agent 轮次并记录图片工具模型及参数模式；删除卡片仅取消其等待请求，停止或清空轮次则中止整轮。 */
+/** 执行 Agent 轮次并保存图片；按本轮任务去重重放事件，取消后的旧请求不能覆盖重试中的轮次。 */
 async function executeAgentRound(
   conversationId: string,
   roundId: string,
@@ -2859,6 +2830,7 @@ async function executeAgentRound(
   const controller = new AbortController()
   const controllerKey = getAgentRoundControllerKey(conversationId, roundId)
   agentRoundControllers.set(controllerKey, controller)
+  let accumulatedText = ''
   try {
     const latestState = useStore.getState()
     const conversation = latestState.agentConversations.find((item) => item.id === conversationId)
@@ -2887,6 +2859,17 @@ async function executeAgentRound(
     const streamingTaskIds: string[] = resume ? [...round.outputTaskIds] : []
     const taskIdByToolCallId = new Map<string, string>()
     const taskByToolCallId = new Map<string, TaskRecord>()
+    // 断线恢复只接续本轮已关联的任务，兼容缺少归属字段的旧记录。
+    if (resume) {
+      const attached = new Set(round.outputTaskIds)
+      for (const task of latestState.tasks) {
+        if (!task.agentToolCallId || !attached.has(task.id)) continue
+        if (task.agentConversationId && task.agentConversationId !== conversationId) continue
+        if (task.agentRoundId && task.agentRoundId !== roundId) continue
+        taskIdByToolCallId.set(task.agentToolCallId, task.id)
+        taskByToolCallId.set(task.agentToolCallId, task)
+      }
+    }
 
     const getDeletedAgentTasks = () => {
       const deletedTasks = getDeletedActiveAgentTasks(conversationId, roundId, controller)
@@ -2921,7 +2904,7 @@ async function executeAgentRound(
       }))
     }
 
-    /** 创建或复用图片卡片并记录图片工具模型及参数模式；轮次停止后禁止在异步恢复时重新创建记录。 */
+    /** 用本轮工具编号创建或复用图片卡片并保存参数，不同会话及轮次可独立使用相同编号。 */
     const ensureStreamingAgentTask = async (
       toolCallId: string,
       taskPrompt = '',
@@ -2931,14 +2914,6 @@ async function executeAgentRound(
       if (controller.signal.aborted) throw createAgentAbortError()
       const existingTaskId = taskIdByToolCallId.get(toolCallId)
       if (existingTaskId) return existingTaskId
-
-      const existingTask = useStore.getState().tasks.find((task) => task.agentToolCallId === toolCallId)
-      if (existingTask) {
-        taskIdByToolCallId.set(toolCallId, existingTask.id)
-        taskByToolCallId.set(toolCallId, existingTask)
-        attachTaskToAgentRound(existingTask.id)
-        return existingTask.id
-      }
 
       const task: TaskRecord = {
         id: genId(),
@@ -2978,20 +2953,23 @@ async function executeAgentRound(
       return task.id
     }
 
+    /** 验证并保存最终图片，记录原图实测尺寸；取消或删除任务时清理孤立结果。 */
     const completeAgentImageTask = async (image: AgentApiResultImage, rawResponsePayload?: string) => {
       const toolCallId = image.toolCallId ?? genId()
       const taskId = await ensureStreamingAgentTask(toolCallId)
       const latestTask = useStore.getState().tasks.find((task) => task.id === taskId)
       if (latestTask?.status === 'done' && latestTask.outputImages.length > 0) return { taskId, committed: true }
 
-      const stored = await storeImageWithSize(image.dataUrl, 'generated')
+      const stored = await storeImageWithSize(image.dataUrl, 'generated', true)
       cacheImage(stored.id, image.dataUrl)
+      const size = await readImageDimensions(image.dataUrl, stored)
       const latestBeforeUpdate = useStore.getState().tasks.find((task) => task.id === taskId)
-      if (!latestBeforeUpdate) {
+      if (!latestBeforeUpdate || controller.signal.aborted) {
         await deleteUnreferencedImageIds([stored.id])
+        if (controller.signal.aborted) throw createAgentAbortError()
         return { taskId, committed: false }
       }
-      const actualParams = deriveAgentImageActualParams(image.actualParams, stored)
+      const actualParams = deriveAgentImageActualParams(image.actualParams, size)
       updateTaskInStore(taskId, {
         prompt: image.revisedPrompt ?? latestBeforeUpdate.prompt,
         outputImages: [stored.id],
@@ -3079,7 +3057,8 @@ async function executeAgentRound(
       ? Math.max(1, Math.trunc(requestSettings.agentMaxToolRounds))
       : DEFAULT_AGENT_MAX_TOOL_ROUNDS
     let accumulatedOutputItems: ResponsesOutputItem[] = resume?.responseOutput ?? []
-    let accumulatedText = resumedAssistantContent
+    const handledImageCallIds = getAgentFunctionOutputCallIds(accumulatedOutputItems)
+    accumulatedText = resumedAssistantContent
     const textSegments: string[] = resumedAssistantContent ? [resumedAssistantContent] : []
     let lastResponseId: string | undefined = round.responseId
     let toolCallsUsed = resume?.toolCallsUsed ?? 0
@@ -3100,38 +3079,50 @@ async function executeAgentRound(
     let reachedToolLimit = resume ? toolCallsUsed >= maxToolCalls : false
     let pendingToolTextSeparator = false
 
-    // Helper: resolve reference image ids to data URLs for batch image calls
-    const resolveReferenceImages = async (referenceIds: string[]): Promise<{ dataUrls: string[]; imageIds: string[] }> => {
-      const dataUrls: string[] = []
-      const imageIds: string[] = []
-      for (const refId of referenceIds) {
-        // Resolve both generated image refs and current/user input refs from XML tags.
-        const latestConv = useStore.getState().agentConversations.find((item) => item.id === conversationId)
-        if (!latestConv) continue
-        for (const r of getAgentRoundPath(latestConv, roundId)) {
-          for (let imgIdx = 0; imgIdx < r.inputImageIds.length; imgIdx++) {
-            const currentRefId = getAgentCurrentReferenceId(r, imgIdx)
-            if (currentRefId === refId) {
-              const imageId = r.inputImageIds[imgIdx]
-              const dataUrl = await ensureImageCached(imageId)
-              if (dataUrl) dataUrls.push(dataUrl)
-              imageIds.push(imageId)
-            }
-          }
-          const outputImages = collectAgentRoundOutputImageSlots(r, useStore.getState().tasks)
-          for (let imgIdx = 0; imgIdx < outputImages.length; imgIdx++) {
-            const generatedRefId = getAgentGeneratedImageReferenceId(r, imgIdx)
-            if (generatedRefId === refId) {
-              const imageId = outputImages[imgIdx]
-              if (!imageId) continue
-              const dataUrl = await ensureImageCached(imageId)
-              if (dataUrl) dataUrls.push(dataUrl)
-              imageIds.push(imageId)
-            }
-          }
-        }
+    const roundPath = getAgentRoundPath(conversation, roundId)
+    const userReferenceIds = uniqueIds(extractAgentReferenceIds(replaceAgentPromptImageReferencesForApi(userMessage.content, round, roundPath, latestState.tasks)))
+    const maskTargetIndex = round.maskTargetImageId ? round.inputImageIds.indexOf(round.maskTargetImageId) : -1
+    const maskReferenceIds = maskDataUrl && maskTargetIndex >= 0 ? [getAgentCurrentReferenceId(round, maskTargetIndex)] : []
+    const requestedReferenceIds = userReferenceIds.length
+      ? userReferenceIds
+      : round.inputImageIds.map((_, index) => getAgentCurrentReferenceId(round, index))
+    const selectedReferenceIds = uniqueIds([...maskReferenceIds, ...requestedReferenceIds])
+
+    /** 核对当前分支中的引用与本地图片，保持编号、文件与任务记录顺序一致；缺失项返回给工具单独报错。 */
+    const resolveReferenceImages = async (referenceIds: string[]) => {
+      const matched: Array<{ refId: string; imageId: string; dataUrl: string }> = []
+      const missing: string[] = []
+      const current = useStore.getState()
+      const latest = current.agentConversations.find((item) => item.id === conversationId)
+      const imageByRef = new Map<string, string>()
+      for (const source of latest ? getAgentRoundPath(latest, roundId) : []) {
+        source.inputImageIds.forEach((id, index) => imageByRef.set(getAgentCurrentReferenceId(source, index), id))
+        collectAgentRoundOutputImageSlots(source, current.tasks).forEach((id, index) => {
+          if (id) imageByRef.set(getAgentGeneratedImageReferenceId(source, index), id)
+        })
       }
-      return { dataUrls, imageIds }
+      for (const refId of referenceIds) {
+        const imageId = imageByRef.get(refId)
+        const dataUrl = imageId ? await ensureImageCached(imageId) : null
+        if (!imageId || !dataUrl) {
+          missing.push(refId)
+          continue
+        }
+        matched.push({ refId, imageId, dataUrl })
+      }
+      // 遮罩只作用于对应主图，文件、工具引用编号和任务历史必须同步调到首位。
+      const target = maskDataUrl ? matched.findIndex((entry) => entry.imageId === round.maskTargetImageId) : -1
+      if (target > 0) matched.unshift(...matched.splice(target, 1))
+      return {
+        dataUrls: matched.map((entry) => entry.dataUrl), imageIds: matched.map((entry) => entry.imageId),
+        referenceIds: matched.map((entry) => entry.refId), maskDataUrl: target >= 0 ? maskDataUrl : undefined, missing,
+      }
+    }
+
+    /** 优先采用工具逐项指定的引用；缺省时按调用方允许的范围回填，保留用户提及或上传的顺序。 */
+    const getToolReferenceIds = (prompt: string, fallbackIds: string[]) => {
+      const itemRefs = uniqueIds(extractAgentReferenceIds(replaceAgentPromptImageReferencesForApi(prompt, round, roundPath, useStore.getState().tasks)))
+      return itemRefs.length ? itemRefs : fallbackIds
     }
 
     const parseSingleImageCallArguments = (args: string): { id: string; prompt: string } | null => {
@@ -3151,6 +3142,7 @@ async function executeAgentRound(
       taskId: string
       prompt: string
       referenceImageDataUrls: string[]
+      maskDataUrl?: string
       taskParams: TaskParams
       signal: AbortSignal
       onPartialImage?: (event: { image: string; partialImageIndex?: number }) => void | Promise<void>
@@ -3166,6 +3158,7 @@ async function executeAgentRound(
         prompt: replaceImageMentionsForApi(opts.prompt, opts.referenceImageDataUrls.length),
         params: opts.taskParams,
         inputImageDataUrls: opts.referenceImageDataUrls,
+        maskDataUrl: opts.maskDataUrl,
         skipCodexCliSizePrompt: true,
         onPartialImage: opts.onPartialImage
           ? (partial) => {
@@ -3207,12 +3200,12 @@ async function executeAgentRound(
     }
 
     /** 执行混合模式单图工具；已删除卡片的取消结果不写入模型的工具输出。 */
-    const executeSingleImageFunctionCall = async (functionCallItem: ResponsesOutputItem): Promise<string | null> => {
+    const executeSingleImageFunctionCall = async (functionCallItem: ResponsesOutputItem, useSelectedReference: boolean): Promise<string | null> => {
       const callId = functionCallItem.call_id ?? ''
       const item = parseSingleImageCallArguments(functionCallItem.arguments ?? '')
       if (!item) return JSON.stringify({ error: 'Invalid or empty image arguments' })
 
-      const referenceIds = uniqueIds(extractAgentReferenceIds(item.prompt))
+      const referenceIds = getToolReferenceIds(item.prompt, useSelectedReference ? selectedReferenceIds : [])
       const references = await resolveReferenceImages(referenceIds)
       const toolCallId = callId || genId()
       const taskParams = {
@@ -3223,15 +3216,17 @@ async function executeAgentRound(
       const taskId = await ensureStreamingAgentTask(toolCallId, item.prompt, references.imageIds, {
         createdAt: Date.now(),
         taskParams,
-        maskTargetImageId: null,
-        maskImageId: null,
+        maskTargetImageId: references.maskDataUrl ? round.maskTargetImageId : null,
+        maskImageId: references.maskDataUrl ? round.maskImageId : null,
       })
 
       try {
+        if (references.missing.length) throw new Error(`参考图不可用：${references.missing.join('、')}，请重新选择原图。`)
         const result = await callHybridImageApiSingle({
           taskId,
           prompt: item.prompt,
           referenceImageDataUrls: references.dataUrls,
+          maskDataUrl: references.maskDataUrl,
           taskParams,
           signal: controller.signal,
           onPartialImage: async ({ image, partialImageIndex }) => {
@@ -3267,7 +3262,7 @@ async function executeAgentRound(
     }
 
     /** 创建批量图片卡片并提交工具请求；出队前跳过已删除卡片，保留其他图片的执行。 */
-    const executeBatchFunctionCall = async (functionCallItem: ResponsesOutputItem): Promise<string> => {
+    const executeBatchFunctionCall = async (functionCallItem: ResponsesOutputItem, useSelectedReference: boolean): Promise<string> => {
       const callId = functionCallItem.call_id ?? ''
       const args = functionCallItem.arguments ?? ''
       const batchItems = parseBatchImageCallArguments(args)
@@ -3278,8 +3273,10 @@ async function executeAgentRound(
 
       // Create task cards in model-provided order before starting network calls.
       const batchExecutionItems = []
+      // 多项批次分别指定参考图；只共享用户明确绘制的遮罩主图。
+      const batchFallbackIds = batchItems.length === 1 ? selectedReferenceIds : maskReferenceIds
       for (const item of batchItems) {
-        const referenceIds = uniqueIds(extractAgentReferenceIds(item.prompt))
+        const referenceIds = getToolReferenceIds(item.prompt, useSelectedReference ? batchFallbackIds : [])
         const references = await resolveReferenceImages(referenceIds)
         const batchToolCallId = genId()
         const taskParams = requestSettings.agentApiConfigMode === 'hybrid'
@@ -3291,16 +3288,17 @@ async function executeAgentRound(
         await ensureStreamingAgentTask(batchToolCallId, item.prompt, references.imageIds, {
           createdAt: Date.now(),
           taskParams,
-          maskTargetImageId: null,
-          maskImageId: null,
+          maskTargetImageId: references.maskDataUrl ? round.maskTargetImageId : null,
+          maskImageId: references.maskDataUrl ? round.maskImageId : null,
           ...(callId ? { agentBatchCallId: callId } : {}),
           agentBatchItemId: item.id,
         })
-        batchExecutionItems.push({ item, batchToolCallId, references, referenceIds, taskParams })
+        batchExecutionItems.push({ item, batchToolCallId, references, taskParams })
       }
 
       // Fire all batch items concurrently after all cards are visible.
-      const batchPromises = batchExecutionItems.map(async ({ item, batchToolCallId, references, referenceIds, taskParams }) => {
+      const batchPromises = batchExecutionItems.map(async ({ item, batchToolCallId, references, taskParams }) => {
+        if (references.missing.length) throw new Error(`参考图不可用：${references.missing.join('、')}，请重新选择原图。`)
         let committed = false
         const batchResult = requestSettings.agentApiConfigMode === 'hybrid'
           ? {
@@ -3309,6 +3307,7 @@ async function executeAgentRound(
                 taskId: taskIdByToolCallId.get(batchToolCallId)!,
                 prompt: item.prompt,
                 referenceImageDataUrls: references.dataUrls,
+                maskDataUrl: references.maskDataUrl,
                 taskParams,
                 signal: controller.signal,
                 onPartialImage: async ({ image, partialImageIndex }) => {
@@ -3327,7 +3326,8 @@ async function executeAgentRound(
               batchItemId: item.id,
               prompt: item.prompt,
               referenceImageDataUrls: references.dataUrls,
-              referenceIds,
+              maskDataUrl: references.maskDataUrl,
+              referenceIds: references.referenceIds,
               allowPromptRewrite: requestSettings.allowPromptRewrite,
               signal: controller.signal,
               isCancelled: () => !useStore.getState().tasks.some((task) => task.id === taskIdByToolCallId.get(batchToolCallId)),
@@ -3418,7 +3418,30 @@ async function executeAgentRound(
     while (true) {
       if (controller.signal.aborted) throw createAgentAbortError()
       if (reachedToolLimit) break
+      const usedBeforeResponse = toolCallsUsed
       const textBeforeResponse = accumulatedText
+      const imageErrors = new Map<string, string>()
+      // 无编号的流式图片按内容和出现顺序与终态快照配对。
+      const unnamedStreamIds = new Map<string, string[]>()
+
+      /** 将原生图片关联到本轮卡片；单张写入失败时记录错误，让同一响应的其他图片继续保存。 */
+      const saveNativeImage = async (image: AgentApiResultImage, toolCallId: string, rawResponsePayload?: string) => {
+        const taskId = await ensureStreamingAgentTask(toolCallId, image.revisedPrompt ?? round.prompt, round.inputImageIds, {
+          createdAt: startedAt, taskParams: imageParams,
+        })
+        try {
+          const completed = await completeAgentImageTask({ ...image, toolCallId }, rawResponsePayload)
+          imageErrors.delete(toolCallId)
+          return completed.committed ? taskId : null
+        } catch (err) {
+          if (controller.signal.aborted) throw createAgentAbortError()
+          const error = err instanceof Error ? err.message : String(err)
+          failAgentImageTask(toolCallId, error, rawResponsePayload)
+          imageErrors.set(toolCallId, error)
+          return null
+        }
+      }
+
       let currentResponseOutputItems: ResponsesOutputItem[] = []
       const result = await callAgentResponsesApi({
         settings: requestSettings,
@@ -3470,7 +3493,13 @@ async function executeAgentRound(
         onImageToolCompleted: shouldStreamAssistantMessage
           ? async (image) => {
               if (controller.signal.aborted) return
-              await completeAgentImageTask(image)
+              const toolCallId = image.toolCallId || genId()
+              if (!image.toolCallId) {
+                const ids = unnamedStreamIds.get(image.dataUrl) ?? []
+                ids.push(toolCallId)
+                unnamedStreamIds.set(image.dataUrl, ids)
+              }
+              await saveNativeImage(image, toolCallId)
             }
           : undefined,
         onImageToolFailed: shouldStreamAssistantMessage
@@ -3487,7 +3516,14 @@ async function executeAgentRound(
       lastResponseId = result.responseId ?? lastResponseId
       currentResponseOutputItems = canonicalizeBatchFunctionCallArguments(
         currentResponseOutputItems.length ? currentResponseOutputItems : result.outputItems ?? [],
-      )
+      ).filter((item) => {
+        if (item.type !== 'function_call' || !item.call_id) return true
+        if (item.name !== 'generate_image_batch' && item.name !== 'generate_image') return true
+        // 同一回合的网关重放可能更换输出项 id，计费的图片请求以稳定的 call_id 为准。
+        if (handledImageCallIds.has(item.call_id)) return false
+        handledImageCallIds.add(item.call_id)
+        return true
+      })
       const deletedTasks = getDeletedAgentTasks()
       const currentRound = getLatestRound()
       if (currentRound) {
@@ -3514,67 +3550,18 @@ async function executeAgentRound(
       const newTextInThisResponse = accumulatedText.slice(textBeforeResponse.length).trim()
       if (newTextInThisResponse) textSegments.push(newTextInThisResponse)
 
-      // Process built-in image_generation_call results (single images)
+      // 终态结果与已流式交付的图片共用卡片，随后补上改写提示词中引用的原图。
       for (const image of result.images) {
-        if (image.toolCallId && taskIdByToolCallId.has(image.toolCallId)) {
-          const completed = await completeAgentImageTask(image, result.rawResponsePayload)
-          if (!completed.committed) continue
-          const completedTaskId = completed.taskId
-          const promptRefIds = uniqueIds(extractAgentReferenceIds(image.revisedPrompt ?? ''))
-          if (promptRefIds.length > 0) {
-            const promptRefs = await resolveReferenceImages(promptRefIds)
-            if (promptRefs.imageIds.length > 0) {
-              const latestTask = useStore.getState().tasks.find((t) => t.id === completedTaskId)
-              if (latestTask) {
-                const mergedInputIds = uniqueIds([...latestTask.inputImageIds, ...promptRefs.imageIds])
-                if (mergedInputIds.length !== latestTask.inputImageIds.length) {
-                  updateTaskInStore(completedTaskId, { inputImageIds: mergedInputIds })
-                }
-              }
-            }
-          }
-          continue
-        }
+        const toolCallId = image.toolCallId || unnamedStreamIds.get(image.dataUrl)?.shift() || genId()
+        const taskId = await saveNativeImage(image, toolCallId, result.rawResponsePayload)
         const promptRefIds = uniqueIds(extractAgentReferenceIds(image.revisedPrompt ?? ''))
+        if (!taskId || !promptRefIds.length) continue
         const promptRefs = await resolveReferenceImages(promptRefIds)
-        const stored = await storeImageWithSize(image.dataUrl, 'generated')
-        cacheImage(stored.id, image.dataUrl)
-        const actualParams = deriveAgentImageActualParams(image.actualParams, stored)
-        const task: TaskRecord = {
-          id: genId(),
-          prompt: image.revisedPrompt ?? round?.prompt ?? userMessage.content,
-          params: imageParams,
-          apiProvider: imageProfile.provider,
-          apiProfileId: imageProfile.id,
-          apiConfigScope: 'agent',
-          apiProfileName: imageProfile.name,
-          apiMode: imageProfile.apiMode,
-          apiModel: imageProfile.model,
-          apiImageModel: imageProfile.apiMode === 'responses' ? imageProfile.imageGenerationModel?.trim() ?? '' : undefined,
-          imageParameterMode: getImageParameterMode(imageProfile),
-          inputImageIds: uniqueIds([...(round?.inputImageIds ?? []), ...promptRefs.imageIds]),
-          maskTargetImageId: round?.maskTargetImageId ?? null,
-          maskImageId: round?.maskImageId ?? null,
-          outputImages: [stored.id],
-          actualParams,
-          actualParamsByImage: { [stored.id]: actualParams },
-          revisedPromptByImage: image.revisedPrompt ? { [stored.id]: image.revisedPrompt } : undefined,
-          rawResponsePayload: result.rawResponsePayload,
-          status: 'done',
-          error: null,
-          createdAt: startedAt,
-          finishedAt: Date.now(),
-          elapsed: Date.now() - startedAt,
-          sourceMode: 'agent',
-          agentConversationId: conversationId,
-          agentRoundId: roundId,
-          agentMessageId: assistantMessageId,
-          agentToolCallId: image.toolCallId,
-          agentToolAction: image.action,
+        const task = useStore.getState().tasks.find((item) => item.id === taskId)
+        if (task && !controller.signal.aborted) {
+          const inputImageIds = uniqueIds([...task.inputImageIds, ...promptRefs.imageIds])
+          if (inputImageIds.length !== task.inputImageIds.length) updateTaskInStore(taskId, { inputImageIds })
         }
-        useStore.getState().setTasks([task, ...useStore.getState().tasks])
-        attachTaskToAgentRound(task.id)
-        await putTask(task)
       }
 
       if (result.rawResponsePayload && streamingTaskIds.length > 0) {
@@ -3583,6 +3570,10 @@ async function executeAgentRound(
           if (latestTask && !latestTask.rawResponsePayload) updateTaskInStore(taskId, { rawResponsePayload: result.rawResponsePayload })
         }
       }
+
+      // 同一响应可同时包含成功图片和终态错误；先保存图片，再终止后续工具调用。
+      if (result.responseError) throw new Error(result.responseError)
+      if (imageErrors.size) throw new Error([...new Set(imageErrors.values())].join('；'))
 
       // Check for function calls that require continuation
       const imageFunctionCalls = currentResponseOutputItems.filter(
@@ -3602,9 +3593,10 @@ async function executeAgentRound(
       // Collect function_call_output items for all function calls that need responses
       const functionCallOutputs: ResponsesOutputItem[] = []
 
+      const useSelectedReference = usedBeforeResponse === 0 && responseToolCalls + imageFunctionCalls.length + batchFunctionCalls.length === 1
       if (imageFunctionCalls.length > 0) {
         for (const fc of imageFunctionCalls) {
-          const output = await executeSingleImageFunctionCall(fc)
+          const output = await executeSingleImageFunctionCall(fc, useSelectedReference)
           if (output == null) continue
           functionCallOutputs.push({
             type: 'function_call_output',
@@ -3616,7 +3608,7 @@ async function executeAgentRound(
 
       if (batchFunctionCalls.length > 0) {
         for (const fc of batchFunctionCalls) {
-          const output = await executeBatchFunctionCall(fc)
+          const output = await executeBatchFunctionCall(fc, useSelectedReference)
           functionCallOutputs.push({
             type: 'function_call_output',
             call_id: fc.call_id,
@@ -3633,6 +3625,8 @@ async function executeAgentRound(
         })
       }
 
+      // 工具返回和持久化都可能跨越一次停止与重试，此后只允许当前执行写回轮次。
+      if (controller.signal.aborted) throw createAgentAbortError()
       const latestDeletedTasks = getDeletedAgentTasks()
       const cleanedConversation = useStore.getState().agentConversations.find((item) => item.id === conversationId)
       const latestRoundForCleanup = cleanedConversation?.rounds.find((item) => item.id === roundId)
@@ -3668,6 +3662,11 @@ async function executeAgentRound(
         rounds: current.rounds.map((item) => item.id === roundId ? { ...item, responseId: lastResponseId, responseOutput: accumulatedOutputItemsWithFunctionOutputs } : item),
       }))
 
+      // 图片接口已给出明确失败，保存工具结果并交给用户决定是否重试，避免模型反复提交同一批任务。
+      accumulatedOutputItems = accumulatedOutputItemsWithFunctionOutputs
+      if (useStore.getState().tasks.some((task) => task.status === 'error' && streamingTaskIds.includes(task.id))) break
+      // 纯续跑或参数无效也会消耗一轮，避免没有成功图片时绕过连续工具调用上限。
+      if (toolCallsUsed === usedBeforeResponse) toolCallsUsed += 1
       if (toolCallsUsed >= maxToolCalls) {
         reachedToolLimit = true
         break
@@ -3690,7 +3689,6 @@ async function executeAgentRound(
         maxToolCalls,
         loadImage: ensureImageCached,
       })
-      accumulatedOutputItems = accumulatedOutputItemsWithFunctionOutputs
       pendingToolTextSeparator = true
     }
 
@@ -3703,9 +3701,15 @@ async function executeAgentRound(
     )
 
     const latestTasks = useStore.getState().tasks
-    const existingTaskIds = new Set(latestTasks.map((task) => task.id))
-    const taskIds = streamingTaskIds.filter((taskId) => existingTaskIds.has(taskId))
-    const outputIds = taskIds.flatMap((taskId) => latestTasks.find((task) => task.id === taskId)?.outputImages ?? [])
+    const tasksById = new Map(latestTasks.map((task) => [task.id, task]))
+    const roundTasks = streamingTaskIds.map((id) => tasksById.get(id)).filter((task): task is TaskRecord => Boolean(task))
+    const taskIds = roundTasks.map((task) => task.id)
+    const outputIds = roundTasks.flatMap((task) => task.outputImages)
+    const failedTasks = roundTasks.filter((task) => task.status === 'error')
+    const failureReason = failedTasks[0]?.error || '图像生成失败'
+    const imageError = failedTasks.length === 0 ? null : outputIds.length > 0
+      ? `已保存 ${outputIds.length} 张图片，${failedTasks.length} 个任务失败。${failureReason}`
+      : failureReason
     const latestConversation = useStore.getState().agentConversations.find((item) => item.id === conversationId)
     const latestRound = latestConversation?.rounds.find((item) => item.id === roundId)
     const deletedTasks = getDeletedAgentTasks()
@@ -3717,7 +3721,7 @@ async function executeAgentRound(
     const finalContent = [joinedText, limitNotice]
       .filter(Boolean)
       .join(joinedText ? '\n\n' : '')
-      || (taskIds.length > 0 || outputIds.length > 0 ? '图像已生成。' : '')
+      || (imageError ? `请求失败：${imageError}` : outputIds.length > 0 ? '图像已生成。' : '')
 
     const assistantMessage: AgentMessage = {
       id: assistantMessageId,
@@ -3739,8 +3743,8 @@ async function executeAgentRound(
               outputTaskIds: taskIds,
               responseId: lastResponseId,
               responseOutput,
-              status: 'done',
-              error: null,
+              status: imageError ? 'error' : 'done',
+              error: imageError,
               finishedAt: Date.now(),
             }
           : round,
@@ -3750,6 +3754,11 @@ async function executeAgentRound(
         : [...current.messages, assistantMessage],
     }))
 
+    if (imageError) {
+      useStore.getState().showToast(imageError, 'error')
+      showTaskCompletionNotification('Agent 回复失败', '请回到应用查看详情。', 'task-failure')
+      return
+    }
     useStore.getState().showToast(outputIds.length > 0 ? 'Agent 已生成图片' : 'Agent 已回复', 'success')
     showTaskCompletionNotification(
       outputIds.length > 0 ? 'Agent 已生成图片' : 'Agent 已回复',
@@ -3757,7 +3766,7 @@ async function executeAgentRound(
     )
   } catch (err) {
     if (controller.signal.aborted) {
-      if (markAgentRoundStopped(conversationId, roundId)) {
+      if (agentRoundControllers.get(controllerKey) === controller && markAgentRoundStopped(conversationId, roundId)) {
         useStore.getState().showToast('已停止生成', 'info')
       }
       return
@@ -3774,22 +3783,28 @@ async function executeAgentRound(
 
     markAgentRoundTasksFailed(conversationId, roundId, message, getRawErrorPayload(err).rawResponsePayload)
 
+    const savedCount = useStore.getState().tasks
+      .filter((task) => task.agentConversationId === conversationId && task.agentRoundId === roundId && task.status === 'done')
+      .reduce((count, task) => count + task.outputImages.length, 0)
+    if (savedCount > 0) message = `已保存 ${savedCount} 张图片，Agent 回复未完成。${message}`
+
     updateAgentConversation(conversationId, (current) => {
       const failedRound = current.rounds.find((round) => round.id === roundId)
       const existingAssistantMessage = failedRound?.assistantMessageId
         ? current.messages.find((item) => item.id === failedRound.assistantMessageId)
         : current.messages.find((item) => item.roundId === roundId && item.role === 'assistant')
-      const errorContent = `请求失败：${message}`
+      const errorContent = accumulatedText.trim() || `请求失败：${message}`
+      const assistantId = existingAssistantMessage?.id ?? genId()
 
       return {
         ...current,
-        title: current.rounds.length === 1 && current.rounds[0].id === roundId ? '新对话' : current.title,
+        title: !savedCount && current.rounds.length === 1 && current.rounds[0].id === roundId ? '新对话' : current.title,
         updatedAt: Date.now(),
         rounds: current.rounds.map((round) =>
           round.id === roundId
             ? {
                 ...round,
-                ...(existingAssistantMessage ? { assistantMessageId: existingAssistantMessage.id } : {}),
+                assistantMessageId: assistantId,
                 status: 'error',
                 error: message,
                 finishedAt: Date.now(),
@@ -3797,13 +3812,14 @@ async function executeAgentRound(
             : round,
         ),
         messages: existingAssistantMessage
-          ? current.messages.map((item) => item.id === existingAssistantMessage.id ? { ...item, content: errorContent } : item)
+          ? current.messages.map((item) => item.id === assistantId ? { ...item, content: item.content.trim() || errorContent } : item)
           : [
               ...current.messages,
               {
-                id: genId(),
+                id: assistantId,
                 role: 'assistant',
                 content: errorContent,
+                outputTaskIds: failedRound?.outputTaskIds ?? [],
                 roundId,
                 createdAt: Date.now(),
               },
@@ -3819,7 +3835,7 @@ async function executeAgentRound(
     const deletedTasks = getDeletedActiveAgentTasks(conversationId, roundId, controller)
     try {
       const cleanup = scrubAgentOutputPayloadsForDeletedTasks(deletedTasks)
-      if (cleanup.updatedTasks.length > 0 || cleanup.updatedConversations.length > 0) {
+      if (cleanup.updatedTasks.length > 0 || cleanup.conversationChanges.length > 0) {
         await persistTaskDeletionCleanup([], cleanup)
       }
     } catch (err) {
@@ -3913,7 +3929,7 @@ async function executeTask(taskId: string, retryIndices?: number[]) {
           const requestIndex = retryIndices?.[event.requestIndex] ?? event.requestIndex
           if (!event.result.images.length || event.requestIndex + event.result.images.length > (retryIndices?.length ?? task.params.n)) throw new Error('接口返回图片数量不符合本次请求')
           if (before.imageRequests?.[requestIndex]?.state === 'saved') return
-          const stored = await storeTaskOutputImages(task, event.result.images, true)
+          const stored = await storeTaskOutputImages(task, event.result.images)
           let latest = useStore.getState().tasks.find((item) => item.id === taskId)
           if (!latest || latest.status !== 'running' || taskExecutions.get(taskId) !== execution) {
             await deleteUnreferencedImageIds([...stored.outputIds, ...(stored.transparentOriginalImageIds ?? [])])
@@ -4284,8 +4300,10 @@ export async function deleteFavoriteCollection(collectionId: string, deleteTasks
   useStore.getState().showToast(`已删除收藏夹「${collection.name}」`, 'success')
 }
 
-/** 按原编号补缺图并保留原路径、图片工具模型与核对基准；旧记录可补齐等价比例或 Grok 缺省值，真实参数变化仍拒绝，未知结果先确认。 */
+/** 按原编号补图；已发送或无法判明发送状态的中断位置先确认，重试记录写盘失败时保留原任务。 */
 export async function retryTask(task: TaskRecord, requestIndex?: number, confirmUnknown = false) {
+  const owner = getGalleryTaskOwner()
+  const galleryOwnerId = owner ? await owner : undefined
   const { settings, tasks } = useStore.getState()
   const storedSource = tasks.find((item) => item.id === task.id)
   if (!storedSource || storedSource.status === 'running' || storedSource.falRecoverable || storedSource.customRecoverable) return
@@ -4297,7 +4315,12 @@ export async function retryTask(task: TaskRecord, requestIndex?: number, confirm
     ? missingSlots.filter((slot) => requestIndex === undefined || slot.requestIndex === requestIndex).map((slot) => slot.requestIndex)
     : undefined
   if (requestIndex !== undefined && !retryIndices?.length) return
-  if (!confirmUnknown && source.imageRequests?.some((item, index) => item.state === 'unknown' && (retryIndices ? retryIndices.includes(index) : requestIndex === undefined || index === requestIndex))) {
+  const hasUnknownRequest = missingSlots.some((slot) => {
+    if (retryIndices && !retryIndices.includes(slot.requestIndex)) return false
+    const state = source.imageRequests?.[slot.requestIndex]?.state
+    return state === 'unknown' || state === 'running' || state === 'saving' || (!state && source.error === '请求中断')
+  })
+  if (!confirmUnknown && hasUnknownRequest) {
     useStore.getState().setConfirmDialog({
       title: '确认重新生成未知结果？',
       message: '部分请求已经发送，但未确认最终结果，可能已计费。请先核对服务方记录；继续补图可能再次计费，已保存图片将保留。',
@@ -4357,6 +4380,7 @@ export async function retryTask(task: TaskRecord, requestIndex?: number, confirm
     ...(overwrite ? source : {}),
     id: taskId,
     prompt: source.prompt,
+    galleryOwnerId,
     // 保留旧图的原始核对基准；callImageApi 会为补图请求单独规范化缺省参数。
     params: preservesOutputs ? source.params : taskParams,
     apiProvider: activeProfile.provider,
@@ -4414,7 +4438,28 @@ export async function retryTask(task: TaskRecord, requestIndex?: number, confirm
   useStore.getState().setTasks(overwrite
     ? tasks.map((item) => item.id === taskId ? newTask : item)
     : [newTask, ...tasks])
-  await putTask(newTask)
+  try {
+    await putTask(newTask)
+  } catch (err) {
+    const current = useStore.getState()
+    const staged = current.tasks.find((item) => item.id === taskId)
+    if (staged?.status === 'running' && staged.startedAt === startedAt) {
+      // 写盘期间的收藏操作也可能把暂存的“生成中”写入数据库；同时还原持久化记录。
+      const restored = staged === newTask ? storedSource : { ...storedSource, isFavorite: staged.isFavorite, favoriteCollectionIds: staged.favoriteCollectionIds }
+      current.setTasks(overwrite ? current.tasks.map((item) => item.id === taskId ? restored : item) : current.tasks.filter((item) => item.id !== taskId))
+      if (staged !== newTask) {
+        try {
+          if (overwrite) await putTask(restored)
+          else await dbDeleteTask(taskId)
+        } catch {
+          current.showToast('保存任务失败，本地记录还原失败，请检查存储空间', 'error')
+          return
+        }
+      }
+    }
+    current.showToast(`保存任务失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    return
+  }
   if (overwrite && !retryIndices) {
     void deleteUnreferencedImageIds([
       ...source.outputImages,
@@ -4506,6 +4551,8 @@ export async function submitImageRegeneration(draft: ImageRegenerationDraft): Pr
         transparentOutput: transparentMeta?.transparentOutput, transparentPrompt: transparentMeta?.effectivePrompt,
         outputImages: [], status: 'running', error: null, createdAt, startedAt: createdAt, finishedAt: null, elapsed: null,
       }
+      const owner = getGalleryTaskOwner()
+      if (owner) task.galleryOwnerId = await owner
       await putTask(task)
       if (!useStore.getState().tasks.some((item) => item.id === entry.source.id)) {
         await dbDeleteTask(task.id)
@@ -4818,24 +4865,12 @@ async function removeTasks(taskIds: string[], updateState?: TaskDeletionStateUpd
     taskQueueControllers.delete(task.id)
   }
 
+  const previousConversations = useStore.getState().agentConversations
   const cleanup = scrubAgentOutputPayloadsForDeletedTasks(deletedTasks)
-  const domainUpdatedConversations: AgentConversation[] = []
-  if (updateState) {
-    useStore.setState((state) => {
-      const patch = updateState(state, toDelete)
-      if (!patch) return state
-      if (patch.agentConversations) {
-        const previousById = new Map(state.agentConversations.map((conversation) => [conversation.id, conversation]))
-        domainUpdatedConversations.push(...patch.agentConversations.filter((conversation) => previousById.get(conversation.id) !== conversation))
-      }
-      return patch
-    })
-  }
-  const updatedConversations = new Map(cleanup.updatedConversations.map((conversation) => [conversation.id, conversation]))
-  for (const conversation of domainUpdatedConversations) updatedConversations.set(conversation.id, conversation)
+  if (updateState) useStore.setState((state) => updateState(state, toDelete) ?? state)
   await persistTaskDeletionCleanup(deletedTasks.map((task) => task.id), {
-    ...cleanup,
-    updatedConversations: [...updatedConversations.values()],
+    updatedTasks: cleanup.updatedTasks,
+    conversationChanges: getAgentConversationChanges(previousConversations, useStore.getState().agentConversations),
   })
   await deleteUnreferencedImageIds(deletedImageIds)
   return deletedTasks.length
@@ -4913,6 +4948,7 @@ export async function clearData(options: ClearOptions = { clearConfig: true, cle
     for (const controller of agentRoundControllers.values()) controller.abort()
     agentRoundControllers.clear()
     await dbClearTasks()
+    await flushAgentConversationsToIndexedDB()
     await dbClearAgentConversations()
     await clearImages()
     clearImageCaches()
@@ -5003,7 +5039,7 @@ export interface ExportOptions {
   exportTasks?: boolean
 }
 
-/** 通过现有分卷备份导出配置、任务、原图及分组信息。 */
+/** 生成分卷备份；导出任务前提交本页会话修改，再从数据库读取各标签页已保存的记录。 */
 export async function exportData(options: ExportOptions = { exportConfig: true, exportTasks: true }) {
   // 导出全程可取消：网页版放弃后续下载，客户端丢弃正在写入的临时文件
   const signal = startDataProgress('export', true)
@@ -5011,9 +5047,11 @@ export async function exportData(options: ExportOptions = { exportConfig: true, 
   try {
     const state = useStore.getState()
     if (options.exportTasks && hasActiveDataOperations(state.tasks, state.agentConversations)) throw new Error('有任务正在进行，完成或停止后再导出。')
+    if (options.exportTasks) await flushAgentConversationsToIndexedDB()
     const tasks = options.exportTasks ? await getAllTasks() : []
+    const agentConversations = options.exportTasks ? await getAllAgentConversations() : []
     const imageIds = options.exportTasks ? await getAllImageIds() : []
-    const { settings, agentConversations, favoriteCollections, defaultFavoriteCollectionId } = state
+    const { settings, favoriteCollections, defaultFavoriteCollectionId } = state
     const exportedAt = Date.now()
     const params = {
       options,
@@ -5118,7 +5156,7 @@ export async function restoreExplicitPresetConfig(ids: { providerIds: string[], 
   return true
 }
 
-/** 导入现有格式备份并合并分组；同任务 ID 沿用既有导入写入语义，已有分组归属优先。 */
+/** 导入 ZIP 时校验配置、仅补缺失的任务和图片，并合并会话与分组；失败时显示错误并返回 false。 */
 export async function importData(input: File | File[], options: ImportOptions = { importConfig: true, importTasks: true }): Promise<boolean> {
   // 只允许在解析备份阶段取消；开始写入后取消会留下半份数据
   const signal = startDataProgress('import', true)
@@ -5159,12 +5197,21 @@ export async function importData(input: File | File[], options: ImportOptions = 
     // 在写入任务前确定配置 ID；普通备份各自映射，分卷共享配置所在卷的映射。
     const profileIdMaps = new Map<typeof selected[number], Map<string, string>>()
     const agentProfileIdMaps = new Map<typeof selected[number], Map<string, string>>()
+    const explicitProviderIds = new Set<string>()
+    const explicitProfileIds = new Set<string>()
     const importedSettings = options.importConfig ? settingsManifests.reduce((current, part) => {
+      const settings = part.manifest.settings!
+      // 旧版仅含单配置；只恢复备份明确携带的预置 ID，防止归一化的默认 ID 被一并恢复。
+      for (const [entries, ids] of [[settings.customProviders, explicitProviderIds], [settings.profiles, explicitProfileIds]] as const) {
+        if (entries === undefined) continue
+        if (!Array.isArray(entries)) throw new Error('备份中的配置列表格式无效。')
+        for (const entry of entries) if (typeof entry?.id === 'string') ids.add(entry.id)
+      }
       const profileIdMap = new Map<string, string>()
       profileIdMaps.set(part, profileIdMap)
       const agentProfileIdMap = new Map<string, string>()
       agentProfileIdMaps.set(part, agentProfileIdMap)
-      return mergeImportedSettings(current, part.manifest.settings, { preserveInternalIds: true, profileIdMap, agentProfileIdMap })
+      return mergeImportedSettings(current, settings, { preserveInternalIds: true, profileIdMap, agentProfileIdMap })
     }, useStore.getState().settings) : null
     const importedTasks = selected.flatMap((part) => {
       const source = part.manifest.settings ? part : multipart ? settingsManifests[0] : undefined
@@ -5177,14 +5224,14 @@ export async function importData(input: File | File[], options: ImportOptions = 
         return id ? { ...migrated, apiProfileId: id } : migrated
       })
     })
-    const importedAgentConversations = selected.flatMap((part) => part.manifest.agentConversations ?? [])
-    const hasTaskData = selected.some((part) => part.manifest.tasks != null || part.manifest.imageFiles != null || part.manifest.galleryGroups != null)
+    const hasTaskData = selected.some((part) => part.manifest.tasks != null || part.manifest.imageFiles != null || part.manifest.thumbnailFiles != null || part.manifest.galleryGroups != null || part.manifest.agentConversations != null)
 
     // 先关闭取消再检查，确保点了取消就不会进入写入阶段
     setDataProgressCancelable(false)
     throwIfAborted(signal)
 
-    const importedImageIds: string[] = []
+    const thumbnailBackfillIds = new Set<string>()
+    let addedTaskCount = 0
     if (options.importTasks && hasTaskData) {
       // 原图和缩略图合并计数，分片交替写入时进度条也只增不减
       const fileTotal = selected.reduce((sum, part) => sum + Object.keys(part.manifest.imageFiles ?? {}).length + Object.keys(part.manifest.thumbnailFiles ?? {}).length, 0)
@@ -5192,12 +5239,13 @@ export async function importData(input: File | File[], options: ImportOptions = 
       for (const [idx, part] of selected.entries()) {
         updateDataProgress(selected.length > 1 ? `读取备份（第 ${idx + 1} / ${selected.length} 个）` : '读取备份', filesDone, fileTotal, 'file')
         const { manifest, files: zipFiles } = await readExportZip(new Uint8Array(await part.file.arrayBuffer()))
+        const addedInPart = new Set<string>()
         for (const [id, info] of Object.entries(manifest.imageFiles ?? {})) {
           // 先计入当前文件，写到最后一个时进度到 100%
           updateDataProgress('写入图片和缩略图', ++filesDone, fileTotal, 'file')
           const dataUrl = readExportZipFileAsDataUrl(zipFiles, info.path)
           if (!dataUrl) continue
-          await putImage({
+          const added = await addImageIfMissing({
             id,
             dataUrl,
             createdAt: info.createdAt,
@@ -5205,22 +5253,35 @@ export async function importData(input: File | File[], options: ImportOptions = 
             width: info.width,
             height: info.height,
           })
-          cacheImage(id, dataUrl)
-          importedImageIds.push(id)
+          if (added) {
+            cacheImage(id, dataUrl)
+            addedInPart.add(id)
+            thumbnailBackfillIds.add(id)
+          }
         }
 
         for (const [id, info] of Object.entries(manifest.thumbnailFiles ?? {})) {
           updateDataProgress('写入图片和缩略图', ++filesDone, fileTotal, 'file')
+          if (!addedInPart.has(id)) {
+            if (await getStoredImageThumbnail(id)) continue
+            // 只核对本卷未新增且缺缩略图的原图；其他内容或缺原图的备份由本地原图重新生成预览。
+            const path = manifest.imageFiles?.[id]?.path
+            const expected = path ? readExportZipFileAsDataUrl(zipFiles, path) : null
+            if (!expected || (await getImage(id))?.dataUrl !== expected) {
+              thumbnailBackfillIds.add(id)
+              continue
+            }
+          }
           const thumbnailDataUrl = readExportZipFileAsDataUrl(zipFiles, info.path)
           if (!thumbnailDataUrl) continue
-          await putImageThumbnail({
+          const added = await addThumbnailIfMissing({
             id,
             thumbnailDataUrl,
             width: info.width,
             height: info.height,
             thumbnailVersion: info.thumbnailVersion,
           })
-          cacheThumbnail(id, {
+          if (added) cacheThumbnail(id, {
             src: thumbnailDataUrl,
             width: info.width,
             height: info.height,
@@ -5230,12 +5291,6 @@ export async function importData(input: File | File[], options: ImportOptions = 
       }
 
       updateDataProgress('写入任务和会话')
-      for (const task of importedTasks) {
-        // startedAt 来自导入文件，非法值会让计时和“重试于”显示异常
-        await putTask(Number.isFinite(task.startedAt) || task.startedAt === undefined ? task : { ...task, startedAt: undefined })
-      }
-
-      const tasks = await getAllTasks()
       const state = useStore.getState()
       const importedFavoriteCollections = selected.flatMap((part) => part.manifest.favoriteCollections ?? [])
       const mergedFavorites = mergeFavoriteCollections(state.favoriteCollections, importedFavoriteCollections)
@@ -5246,46 +5301,54 @@ export async function importData(input: File | File[], options: ImportOptions = 
       const defaultFavoriteCollectionId = mergedFavorites.importedCollections.length
         ? resolveDefaultFavoriteCollectionId(favoriteCollections, importedDefaultFavoriteCollectionId)
         : state.defaultFavoriteCollectionId
-      const normalizedFavorites = normalizeLoadedFavoriteState(tasks, favoriteCollections, defaultFavoriteCollectionId)
-      const galleryGroups = mergeGalleryGroups(state.galleryGroups, selected.flatMap((part) => part.manifest.galleryGroups ?? []), new Set(tasks.map((task) => task.id)), genId)
+      // 在插入前迁移备份记录，避免为清洗旧收藏再次覆盖本地任务或并发的收藏修改。
+      const normalizedFavorites = normalizeLoadedFavoriteState(importedTasks, favoriteCollections, defaultFavoriteCollectionId)
+      // 先保存任务引用的收藏夹，使中途写盘失败后重开也能识别已落盘任务的原归属。
       useStore.setState({
-        galleryGroups,
-        tasks: normalizedFavorites.tasks,
         favoriteCollections: normalizedFavorites.collections,
         defaultFavoriteCollectionId: normalizedFavorites.defaultFavoriteCollectionId,
       })
-      if (normalizedFavorites.changed) await Promise.all(normalizedFavorites.tasks.map((task) => putTask(task)))
-      const normalizedAgentConversations = normalizeAgentConversations(importedAgentConversations)
-        .filter((conversation) => !isEmptyAgentConversation(conversation))
-      useStore.setState((state) => {
-        const agentConversations = mergeImportedAgentConversations(state.agentConversations, normalizedAgentConversations)
-        const activeAgentConversationId = state.activeAgentConversationId && agentConversations.some((conversation) => conversation.id === state.activeAgentConversationId)
-          ? state.activeAgentConversationId
-          : normalizedAgentConversations[0]?.id ?? agentConversations[0]?.id ?? null
-        return {
-          agentConversations,
-          activeAgentConversationId,
-        }
+      if (isTauri && importedTasks.some((task) => task.isFavorite || task.favoriteCollectionIds?.length)) {
+        await flushTauriStorage(useStore.persist.getOptions().name)
+      }
+      for (const task of normalizedFavorites.tasks) {
+        const normalized = Number.isFinite(task.startedAt) || task.startedAt === undefined ? task : { ...task, startedAt: undefined }
+        if (await addTaskIfMissing(getPersistableTask(normalized))) addedTaskCount++
+      }
+      const tasks = await getAllTasks()
+      const galleryGroups = mergeGalleryGroups(state.galleryGroups, selected.flatMap((part) => part.manifest.galleryGroups ?? []), new Set(tasks.map((task) => task.id)), genId)
+      useStore.setState({
+        galleryGroups,
+        tasks,
       })
-      await replaceStoredAgentConversations(useStore.getState().agentConversations)
+      // 普通备份可同时包含同一会话的不同分支，逐份归一化后再按轮次合并。
+      const normalizedAgentConversations = selected.flatMap((part) => normalizeAgentConversations(part.manifest.agentConversations))
+        .filter((conversation) => !isEmptyAgentConversation(conversation))
+      if (normalizedAgentConversations.length) {
+        await flushAgentConversationsToIndexedDB()
+        const beforeRead = useStore.getState().agentConversations
+        const stored = await mergeAgentConversationBackups(getPersistableAgentConversations(normalizedAgentConversations))
+        lastStoredAgentConversations = stored
+        useStore.setState((state) => {
+          const agentConversations = restoreAgentConversationChanges(stored, beforeRead, state.agentConversations)
+          const activeAgentConversationId = state.activeAgentConversationId && agentConversations.some((conversation) => conversation.id === state.activeAgentConversationId)
+            ? state.activeAgentConversationId
+            : normalizedAgentConversations[0].id
+          return { agentConversations, activeAgentConversationId }
+        })
+      }
       skipSupportPromptForImportedData(tasks)
-      void scheduleMissingThumbnailBackfill(importedImageIds)
+      void scheduleMissingThumbnailBackfill([...thumbnailBackfillIds])
     }
 
     if (importedSettings && settingsManifests.length) {
       const state = useStore.getState()
-      const providerIds = new Set(settingsManifests.flatMap((part) =>
-        part.manifest.settings?.customProviders?.map((provider) => provider.id) ?? [],
-      ))
-      const profileIds = new Set(settingsManifests.flatMap((part) =>
-        part.manifest.settings?.profiles.map((profile) => profile.id) ?? [],
-      ))
       const presetProviderIds = getPresetProviderIds()
       const presetProfileIds = getPresetProfileIds()
-      for (const id of providerIds) {
+      for (const id of explicitProviderIds) {
         if (presetProviderIds.has(id)) state.restorePresetProvider(id)
       }
-      for (const id of profileIds) {
+      for (const id of explicitProfileIds) {
         if (presetProfileIds.has(id)) state.restorePresetProfile(id)
       }
       const current = useStore.getState()
@@ -5294,7 +5357,7 @@ export async function importData(input: File | File[], options: ImportOptions = 
 
     let msg = '导入完成'
     if (options.importTasks && hasTaskData) {
-      msg = `已导入 ${importedTasks.length} 个任务`
+      msg = `已导入 ${addedTaskCount} 个任务`
     } else if (options.importConfig && settingsManifests.length) {
       msg = '配置已导入'
     }

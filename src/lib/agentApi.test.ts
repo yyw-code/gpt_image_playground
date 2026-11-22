@@ -3,6 +3,14 @@ import { DEFAULT_PARAMS } from '../types'
 import { createDefaultOpenAIProfile, DEFAULT_SETTINGS } from './apiProfiles'
 import { callAgentConversationTitleApi, callAgentResponsesApi, callBatchImageSingle, parseBatchImageCallArguments } from './agentApi'
 
+/** 向真实的 Agent 请求入口提供内存 SSE，模拟网关分阶段返回的数据。 */
+function mockAgentStream(events: unknown[]) {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+    events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
+    { headers: { 'Content-Type': 'text/event-stream' } },
+  ))
+}
+
 describe('parseBatchImageCallArguments', () => {
   it('trims ids and prompts, fills missing ids, and skips empty prompts', () => {
     expect(parseBatchImageCallArguments(JSON.stringify({ images: [
@@ -40,6 +48,64 @@ describe('callBatchImageSingle', () => {
     vi.restoreAllMocks()
   })
 
+  it.each([false, true])('区分单图接口超时和用户取消（主动取消 %s）', async (cancelled) => {
+    const controller = new AbortController()
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const signal = init!.signal!
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        if (cancelled) controller.abort()
+      })
+    })
+    const result = await callBatchImageSingle({
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', timeout: 0.02 }),
+      params: DEFAULT_PARAMS, batchItemId: 'one', prompt: 'test', referenceImageDataUrls: [], signal: controller.signal,
+    })
+    expect(result.image).toBeNull()
+    expect(result.error).toContain(cancelled ? '请求已取消' : '超过 0.02 秒')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('批量编辑传输遮罩时，工具接收原始遮罩，首张输入保留为目标图', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({
+      output: [{ type: 'image_generation_call', id: 'ig_1', result: 'ZmluYWw=' }],
+    }))
+    const profile = createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: false })
+    await callBatchImageSingle({ profile, params: DEFAULT_PARAMS, batchItemId: 'a', prompt: '局部修改',
+      referenceImageDataUrls: ['data:image/png;base64,dGFyZ2V0'], maskDataUrl: 'data:image/png;base64,bWFzaw==',
+    })
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(body.tools[0]).toMatchObject({ type: 'image_generation', input_image_mask: { image_url: 'data:image/png;base64,bWFzaw==' } })
+    expect(body.input[0].content[1]).toMatchObject({ type: 'input_image', image_url: 'data:image/png;base64,dGFyZ2V0' })
+  })
+
+  it('单图已经完成后即使流尾失败也返回该图', async () => {
+    const item = { type: 'image_generation_call', id: 'ig_1', result: 'ZmluYWw=' }
+    mockAgentStream([
+      { type: 'response.output_item.done', item },
+      { type: 'response.failed', response: { error: { message: 'stream failed later' } } },
+    ])
+    const onImageToolCompleted = vi.fn()
+    const result = await callBatchImageSingle({
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true }),
+      params: DEFAULT_PARAMS, batchItemId: 'one', prompt: 'test', referenceImageDataUrls: [], onImageToolCompleted,
+    })
+    expect(result).toMatchObject({ error: null, image: { toolCallId: 'ig_1' } })
+    expect(onImageToolCompleted).toHaveBeenCalledTimes(1)
+  })
+
+  it('未请求流式但上游实际以 SSE 返回时，仍能交付图片', async () => {
+    mockAgentStream([{ type: 'response.completed', response: { output: [
+      { type: 'image_generation_call', id: 'ig_1', status: 'completed', result: 'ZmluYWw=' },
+    ] } }])
+    const profile = createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: false })
+    await expect(callBatchImageSingle({
+      profile, params: DEFAULT_PARAMS, batchItemId: 'one', prompt: 'test', referenceImageDataUrls: [],
+    })).resolves.toMatchObject({ error: null, image: { toolCallId: 'ig_1' } })
+    await expect(callAgentResponsesApi({ profile, params: DEFAULT_PARAMS, settings: DEFAULT_SETTINGS, input: 'test' }))
+      .resolves.toMatchObject({ images: [{ toolCallId: 'ig_1' }] })
+  })
+
   it('reports the image tool error without a misleading streaming hint', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
       error: { message: "Tool choice 'required' must be specified with 'tools' parameter." },
@@ -65,6 +131,102 @@ describe('callBatchImageSingle', () => {
 describe('callAgentResponsesApi', () => {
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it.each([
+    ['response.failed', { status: 'failed', error: { message: 'capacity exhausted' } }, 'capacity exhausted'],
+    ['response.incomplete', { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }, 'max_output_tokens'],
+  ] as const)('保留 HTTP 200 和 SSE 的 %s 失败原因', async (type, payload, reason) => {
+    const opts = { settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true }) }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(payload))
+    await expect(callAgentResponsesApi(opts)).rejects.toThrow(reason)
+    mockAgentStream([{ type, response: payload }])
+    await expect(callAgentResponsesApi(opts)).rejects.toThrow(reason)
+  })
+
+  it.each([false, true])('失败终态保留同一个回包中的已完成图片，交付失败原因（SSE %s）', async (stream) => {
+    const payload = { id: 'resp_1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [
+      { type: 'image_generation_call', id: 'ig_1', status: 'completed', result: 'ZmluYWw=' },
+    ] }
+    if (stream) mockAgentStream([{ type: 'response.incomplete', response: payload }])
+    else vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(payload))
+    const result = await callAgentResponsesApi({
+      settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: stream }),
+    })
+    expect(result.images.map((image) => image.toolCallId)).toEqual(['ig_1'])
+    expect(result.responseError).toContain('max_output_tokens')
+  })
+
+  it('仅收到开始事件或进行中的工具后断流须报错', async () => {
+    const created = { type: 'response.created', response: { id: 'resp_1', output: [] } }
+    const added = { type: 'response.output_item.added', item: { type: 'image_generation_call', id: 'ig_1', status: 'in_progress' } }
+    for (const events of [[created], [added], [created, added]]) {
+      mockAgentStream(events)
+      await expect(callAgentResponsesApi({
+        settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+        profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true }),
+      })).rejects.toThrow('最终响应')
+    }
+  })
+
+  it('部分输出尚未完成就断流时保留先前完成的图片', async () => {
+    mockAgentStream([
+      { type: 'response.output_item.done', item: { type: 'image_generation_call', id: 'ig_1', result: 'ZmluYWw=' } },
+      { type: 'response.output_item.added', item: { type: 'image_generation_call', id: 'ig_2', status: 'in_progress' } },
+    ])
+    const result = await callAgentResponsesApi({
+      settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: false }),
+    })
+    expect(result.images.map((image) => image.toolCallId)).toEqual(['ig_1'])
+    expect(result.responseError).toContain('最终响应')
+  })
+
+  it('失败快照只提供剩余失败项时保留之前已经完成的图片', async () => {
+    mockAgentStream([
+      { type: 'response.output_item.done', item: { type: 'image_generation_call', id: 'ig_1', result: 'ZmluYWw=' } },
+      { type: 'response.failed', response: { error: { message: 'quota' }, output: [
+        { type: 'image_generation_call', id: 'ig_2', status: 'failed' },
+      ] } },
+    ])
+    const result = await callAgentResponsesApi({ settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: false }) })
+    expect(result.images.map((image) => image.toolCallId)).toEqual(['ig_1'])
+    expect(result.responseError).toBe('quota')
+  })
+
+  it.each([
+    [{}, '未返回'],
+    [{ output: [{ type: 'image_generation_call', id: 'ig', status: 'incomplete', incomplete_details: { reason: 'content_filter' } }] }, 'content_filter'],
+  ] as const)('HTTP 200 返回空对象或图像未完成时报告错误', async (payload, expected) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(payload))
+    await expect(callAgentResponsesApi({ settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: false }) })).rejects.toThrow(expected)
+  })
+
+  it('兼容仅以已完成输出项结尾的流并保留响应 ID', async () => {
+    mockAgentStream([
+      { type: 'response.created', response: { id: 'resp_1', status: 'in_progress', output: [] } },
+      { type: 'response.output_item.done', item: { type: 'message', content: [{ type: 'output_text', text: 'finished' }] } },
+    ])
+    const result = await callAgentResponsesApi({
+      settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true }),
+    })
+    expect(result).toMatchObject({ responseId: 'resp_1', text: 'finished' })
+  })
+
+  it('兼容仅提供完整响应快照、没有事件名的代理', async () => {
+    mockAgentStream([{ response: { id: 'resp_1', output: [
+      { type: 'message', content: [{ type: 'output_text', text: 'complete' }] },
+    ] } }])
+    const result = await callAgentResponsesApi({
+      settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true }),
+    })
+    expect(result.text).toBe('complete')
   })
 
   it('收到响应头后流式停顿时仍按超时中止，并给出中文原因', async () => {

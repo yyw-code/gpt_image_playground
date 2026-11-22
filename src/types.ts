@@ -294,6 +294,8 @@ export type TaskStatus = 'running' | 'done' | 'error'
 
 export interface TaskRecord {
   id: string
+  /** 网页画廊任务所属页面的存活锁，用于区分其他标签正在生成和已中断的旧请求。 */
+  galleryOwnerId?: string
   /** 新版本来源及本次分组；旧记录缺省，每个版本仍独立保存完整生成快照。 */
   regeneration?: ImageRegenerationTarget & { mode: 'edit' | 'rerun'; groupId: string }
   prompt: string
@@ -389,6 +391,8 @@ export interface GalleryGroup {
   id: string
   name: string
   taskIds: string[]
+  /** 导入遇到 ID 冲突时记录原标识和名称，后续备份仍可找到同一个本地分组。 */
+  importedFrom?: { id: string; name: string }
 }
 
 export interface FavoriteCollection {
@@ -442,6 +446,12 @@ export interface AgentConversation {
   updatedAt: number
   rounds: AgentRound[]
   messages: AgentMessage[]
+}
+
+/** 当前页面上次保存的会话和本次修改；省略前者表示新增，省略后者表示明确删除。 */
+export interface AgentConversationChange {
+  previous?: AgentConversation
+  next?: AgentConversation
 }
 
 // ===== IndexedDB 存储的图片 =====
@@ -594,8 +604,8 @@ export interface ExportData {
     index: number
     total: number
   }
-  /** 旧备份可能没有 Agent 专用配置，由导入归一化入口迁移。 */
-  settings?: Omit<AppSettings, 'customProviders' | 'agentProfiles'> & { customProviders?: CustomProviderDefinition[]; agentProfiles?: ApiProfile[] }
+  /** 早期备份仅保存地址、密钥、模型和超时，其他字段由配置归一化入口补全。 */
+  settings?: Partial<AppSettings>
   tasks?: TaskRecord[]
   galleryGroups?: GalleryGroup[]
   favoriteCollections?: FavoriteCollection[]

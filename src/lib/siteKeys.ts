@@ -8,6 +8,8 @@ export interface SiteKey {
   key: string
   groupName: string
   platform: string
+  /** 旧版主站可能省略分组生图权限，此时沿用原有的平台判断。 */
+  allowImageGeneration?: boolean
   status: string
   expiresAt: number | null
   quota: number
@@ -43,18 +45,19 @@ export function getSiteKeyAccessError(profile: ApiProfile): string | null {
   return null
 }
 
-/** 返回当前不可选的原因；状态、到期时间、额度和明确的分组平台都参与校验。 */
-export function getSiteKeyUnavailableReason(item: SiteKey, provider: string): string | null {
+/** 按目标供应商、状态与额度判断能否选择；仅生图配置要求分组有生图权限。 */
+export function getSiteKeyUnavailableReason(item: SiteKey, provider: string, requireImageGeneration = true): string | null {
   if (item.status === 'inactive') return '已禁用'
   if (item.status === 'expired' || item.expiresAt !== null && item.expiresAt <= Date.now()) return '已过期'
   if (item.status === 'quota_exhausted' || item.quota > 0 && item.quotaUsed >= item.quota) return '额度已用尽'
   if (item.status !== 'active') return '状态不可用'
   if (!item.key || /[*•…]/.test(item.key)) return '密钥不可完整读取'
   if (item.platform && item.platform !== 'composite' && item.platform !== provider) return '分组不匹配'
+  if (requireImageGeneration && item.allowImageGeneration === false) return '分组未开启生图权限'
   return null
 }
 
-/** 按主站认证身份分页读取本人密钥；不传用户编号、不创建密钥，失败时不回显响应内容。 */
+/** 按登录身份分页读取本人密钥及分组生图权限；失败时不回显凭据或响应内容。 */
 export async function fetchSiteKeys(profile: ApiProfile, page = 1, signal?: AbortSignal): Promise<SiteKeyPage> {
   const error = getSiteKeyAccessError(profile)
   if (error) throw new Error(error)
@@ -102,6 +105,7 @@ export async function fetchSiteKeys(profile: ApiProfile, page = 1, signal?: Abor
         id: item.id, name: item.name.trim() || '未命名密钥', key: item.key.trim(), status: item.status,
         groupName: typeof group?.name === 'string' ? group.name : '未绑定分组',
         platform: typeof group?.platform === 'string' ? group.platform : '',
+        allowImageGeneration: typeof group?.allow_image_generation === 'boolean' ? group.allow_image_generation : undefined,
         expiresAt: item.expires_at === null ? null : Date.parse(item.expires_at as string),
         quota: item.quota, quotaUsed: item.quota_used,
       }

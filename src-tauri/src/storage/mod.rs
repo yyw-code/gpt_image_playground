@@ -73,10 +73,18 @@ impl From<std::io::Error> for StorageError {
 pub type Result<T> = std::result::Result<T, StorageError>;
 
 /// 任务或对话：id 与前端序列化好的 JSON 原文，Rust 不解析业务字段
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Doc {
     pub id: String,
     pub data: String,
+}
+
+/// 前端基于 expected 原始 JSON 合并出的 next；空值分别表示记录原先不存在、或本次删除。
+#[derive(Debug, Deserialize)]
+pub struct ConversationWrite {
+    pub id: String,
+    pub expected: Option<String>,
+    pub next: Option<String>,
 }
 
 pub struct Storage {
@@ -172,7 +180,14 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn put_doc(conn: &Connection, table: &str, doc: &Doc, now: i64) -> Result<()> {
+/// 校验并写入 JSON 记录；备份导入仅补缺，同 ID 冲突与插入在同一条 SQL 中裁决。
+fn put_doc(
+    conn: &Connection,
+    table: &str,
+    doc: &Doc,
+    now: i64,
+    only_if_missing: bool,
+) -> Result<bool> {
     if doc.id.is_empty() {
         return Err(StorageError::new("invalid_argument", "id 不能为空"));
     }
@@ -180,11 +195,13 @@ fn put_doc(conn: &Connection, table: &str, doc: &Doc, now: i64) -> Result<()> {
     serde_json::from_str::<serde::de::IgnoredAny>(&doc.data).map_err(|err| {
         StorageError::new("invalid_argument", format!("数据不是合法 JSON：{err}"))
     })?;
-    conn.execute(
-        &format!("INSERT OR REPLACE INTO {table} (id, data, updated_at) VALUES (?1, ?2, ?3)"),
-        params![doc.id, doc.data, now],
-    )?;
-    Ok(())
+    let sql = if only_if_missing {
+        format!("INSERT INTO {table} (id, data, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO NOTHING")
+    } else {
+        format!("INSERT OR REPLACE INTO {table} (id, data, updated_at) VALUES (?1, ?2, ?3)")
+    };
+    let written = conn.execute(&sql, params![doc.id, doc.data, now])?;
+    Ok(written > 0)
 }
 
 impl Storage {
@@ -244,8 +261,14 @@ impl Storage {
         Ok(out)
     }
 
+    /// 保存普通任务或对话，允许更新已有记录。
     pub fn doc_put(&self, table: &str, doc: &Doc) -> Result<()> {
-        put_doc(&self.lock(), table, doc, now_ms())
+        put_doc(&self.lock(), table, doc, now_ms(), false).map(|_| ())
+    }
+
+    /// 导入备份时仅插入本机缺失的任务，返回是否新增。
+    pub fn insert_task_if_missing(&self, doc: &Doc) -> Result<bool> {
+        put_doc(&self.lock(), TASKS, doc, now_ms(), true)
     }
 
     pub fn doc_delete(&self, table: &str, id: &str) -> Result<()> {
@@ -273,13 +296,71 @@ impl Storage {
             tx.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
         }
         for doc in tasks {
-            put_doc(&tx, TASKS, doc, now)?;
+            put_doc(&tx, TASKS, doc, now, false)?;
         }
         for doc in conversations {
-            put_doc(&tx, CONVERSATIONS, doc, now)?;
+            put_doc(&tx, CONVERSATIONS, doc, now, false)?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// 按指定 ID 读取会话原文，缺失的行不返回；原文供前端原样传回以检查并发写入。
+    pub fn read_conversations(&self, ids: &[String]) -> Result<Vec<Doc>> {
+        let conn = self.lock();
+        let mut query = conn.prepare("SELECT data FROM agent_conversations WHERE id = ?1")?;
+        let mut docs = Vec::new();
+        for id in ids {
+            let data: Option<String> = query.query_row([id], |row| row.get(0)).optional()?;
+            if let Some(data) = data {
+                docs.push(Doc { id: id.clone(), data });
+            }
+        }
+        Ok(docs)
+    }
+
+    /// 在同一写事务中比对所有受影响会话、删除或更新任务并应用会话修改；冲突返回 false，错误回滚全部操作。
+    pub fn commit_conversation_changes(
+        &self,
+        deleted_ids: &[String],
+        tasks: &[Doc],
+        conversations: &[ConversationWrite],
+    ) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for write in conversations {
+            let current: Option<String> = tx.query_row(
+                "SELECT data FROM agent_conversations WHERE id = ?1",
+                [&write.id],
+                |row| row.get(0),
+            ).optional()?;
+            if current != write.expected {
+                return Ok(false);
+            }
+        }
+        let now = now_ms();
+        for id in deleted_ids {
+            tx.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+        }
+        for task in tasks {
+            put_doc(&tx, TASKS, task, now, false)?;
+        }
+        for write in conversations {
+            if write.expected == write.next {
+                continue;
+            }
+            match &write.next {
+                Some(data) => {
+                    let doc = Doc { id: write.id.clone(), data: data.clone() };
+                    put_doc(&tx, CONVERSATIONS, &doc, now, false)?;
+                }
+                None => {
+                    tx.execute("DELETE FROM agent_conversations WHERE id = ?1", [&write.id])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn kv_get_all(&self) -> Result<HashMap<String, String>> {
@@ -358,7 +439,7 @@ impl Storage {
         let now = now_ms();
         tx.execute("DELETE FROM agent_conversations", [])?;
         for doc in conversations {
-            put_doc(&tx, CONVERSATIONS, doc, now)?;
+            put_doc(&tx, CONVERSATIONS, doc, now, false)?;
         }
         tx.commit()?;
         Ok(())
@@ -495,6 +576,26 @@ mod tests {
         );
     }
 
+    /// 同 ID 任务重复导入时保留完整的本地任务；普通保存仍能更新它。
+    #[test]
+    fn import_only_missing_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let local = doc("same", r#"{"favorite":true,"outputs":["a","b"]}"#);
+        let backup = doc("same", r#"{"favorite":false,"outputs":["a"]}"#);
+        assert!(storage.insert_task_if_missing(&local).unwrap());
+        assert!(!storage.insert_task_if_missing(&backup).unwrap());
+        assert_eq!(
+            storage.docs_get_all(TASKS).unwrap(),
+            format!("[{}]", local.data)
+        );
+        storage.doc_put(TASKS, &backup).unwrap();
+        assert_eq!(
+            storage.docs_get_all(TASKS).unwrap(),
+            format!("[{}]", backup.data)
+        );
+    }
+
     #[test]
     fn kv_crud() {
         let dir = tempfile::tempdir().unwrap();
@@ -604,6 +705,40 @@ mod tests {
             storage.docs_get_all(TASKS).unwrap(),
             r#"[{"id":"b","v":2}]"#
         );
+    }
+
+    /// 检查旧快照冲突不删除任务，写入错误完整回滚，成功时只改动明确指定的记录。
+    #[test]
+    fn conditional_conversation_writes_are_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let original = r#"{ "id": "c", "title": "old" }"#;
+        let remote = r#"{"id":"c","title":"remote"}"#;
+        let merged = r#"{"id":"c","title":"merged"}"#;
+        storage.doc_put(TASKS, &doc("t", r#"{"id":"t"}"#)).unwrap();
+        storage.doc_put(CONVERSATIONS, &doc("c", original)).unwrap();
+        storage.doc_put(CONVERSATIONS, &doc("other", r#"{"id":"other"}"#)).unwrap();
+        let read = storage.read_conversations(&["missing".into(), "c".into()]).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].data, original);
+        storage.doc_put(CONVERSATIONS, &doc("c", remote)).unwrap();
+        let mut change = ConversationWrite { id: "c".into(), expected: Some(read[0].data.clone()), next: Some(merged.into()) };
+        let deleted = vec!["t".into()];
+        let apply = |change: &ConversationWrite| storage.commit_conversation_changes(&deleted, &[], std::slice::from_ref(change));
+        assert!(!apply(&change).unwrap());
+        assert_eq!(storage.docs_get_all(TASKS).unwrap(), r#"[{"id":"t"}]"#);
+        change.expected = Some(remote.into());
+        change.next = Some("{invalid".into());
+        assert_eq!(apply(&change).unwrap_err().code, "invalid_argument");
+        assert_eq!(storage.docs_get_all(TASKS).unwrap(), r#"[{"id":"t"}]"#);
+        change.next = Some(merged.into());
+        assert!(apply(&change).unwrap());
+        assert_eq!(storage.docs_get_all(TASKS).unwrap(), "[]");
+        assert_eq!(storage.read_conversations(&["c".into()]).unwrap()[0].data, merged);
+        change.expected = Some(merged.into());
+        change.next = None;
+        assert!(apply(&change).unwrap());
+        assert_eq!(storage.docs_get_all(CONVERSATIONS).unwrap(), r#"[{"id":"other"}]"#);
     }
 
     #[test]

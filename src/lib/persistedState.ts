@@ -4,7 +4,7 @@ import { normalizeGrokResolution, normalizeGrokAspectRatio } from './grokImage'
 import { normalizeImageAspectRatio } from './size'
 import { normalizeAgentConversations } from './agentConversationState'
 import { ensureDefaultFavoriteCollection, normalizeFavoriteCollections, resolveDefaultFavoriteCollectionId } from './favoriteState'
-import { cleanStaleAgentInputDrafts, getPersistableAgentInputDrafts, isEmptyAgentInputDraft, normalizeAgentInputDraft, normalizeAgentInputDrafts, normalizeAgentInputDraftsByKey, saveGalleryInputDraft } from './inputDraftState'
+import { cleanStaleAgentInputDrafts, getPersistableAgentInputDrafts, getPersistableInputImage, isEmptyAgentInputDraft, normalizeAgentInputDraft, normalizeAgentInputDrafts, normalizeAgentInputDraftsByKey, saveGalleryInputDraft } from './inputDraftState'
 import { getPersistableAgentConversations, stripPersistedAgentConversations } from './agentResponseState'
 import { normalizeGalleryGroups } from './galleryGroups'
 
@@ -106,10 +106,11 @@ function normalizeParams(value: unknown, fallback: TaskParams): TaskParams {
   }
 }
 
-/** 保存独立参数、草稿来源身份及画廊整理信息；不复制来源密钥或任务图片。 */
+/** 保存配置、独立草稿及画廊整理信息；参考图仅保存 ID 和有效画板布局，迁移时才附带旧会话。 */
 export function createPersistedState(state: PersistedStateSource, includeLegacyAgentConversations = false): PersistedAppState {
   const settings = normalizeSettings(state.settings)
   const galleryInputDraft = saveGalleryInputDraft(state)
+  const galleryImages = settings.persistInputOnRestart ? galleryInputDraft?.inputImages.map(getPersistableInputImage) ?? [] : []
   return {
     galleryGroups: state.galleryGroups ?? [],
     settings,
@@ -127,13 +128,13 @@ export function createPersistedState(state: PersistedStateSource, includeLegacyA
           reusedTaskApiProfileName: state.reusedTaskApiProfileName ?? null,
           reusedTaskApiProfileMissing: state.reusedTaskApiProfileMissing ?? false,
           reusedTaskApiModel: state.reusedTaskApiModel ?? null,
-          inputImages: galleryInputDraft?.inputImages.map((img) => ({ id: img.id, dataUrl: '' })) ?? [],
+          inputImages: galleryImages,
         }
       : {}),
     dismissedCodexCliPrompts: state.dismissedCodexCliPrompts,
     appMode: state.appMode,
     galleryInputDraft: settings.persistInputOnRestart && galleryInputDraft
-      ? { ...galleryInputDraft, inputImages: galleryInputDraft.inputImages.map((img) => ({ id: img.id, dataUrl: '' })) }
+      ? { ...galleryInputDraft, inputImages: galleryImages }
       : null,
     ...(includeLegacyAgentConversations
       ? { agentConversations: getPersistableAgentConversations(state.agentConversations) }

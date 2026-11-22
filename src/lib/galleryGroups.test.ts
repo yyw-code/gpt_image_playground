@@ -44,7 +44,23 @@ describe('画廊分组整理信息', () => {
       { id: 'ideas', name: '灵感', taskIds: ['second'] },
       { id: 'ideas', name: '灵感', taskIds: ['third'] },
     ], new Set(['old', 'imported', 'second', 'third']), () => 'new')
-    expect(merged).toEqual([groups[0], { ...groups[1], taskIds: ['other', 'second', 'third'] }, { id: 'new', name: '外部作品', taskIds: ['imported'] }])
+    expect(merged).toEqual([groups[0], { ...groups[1], taskIds: ['other', 'second', 'third'] }, { id: 'new', name: '外部作品', taskIds: ['imported'], importedFrom: { id: 'products', name: '外部作品' } }])
     expect(groups[1].taskIds).toEqual(['other'])
+  })
+
+  it('恢复同一冲突分组可重复执行，本地改名后仍保留归属且不会误合入其他同名组', () => {
+    const current = [...groups, { id: 'same-name', name: '外部作品', taskIds: ['unrelated'] }]
+    const incoming = { id: 'products', name: '外部作品', taskIds: ['a'] }
+    const valid = new Set(['a', 'b', 'unrelated'])
+    let sequence = 0
+    const createId = () => `restored-${++sequence}`
+    const first = mergeGalleryGroups(current, [incoming], valid, createId)
+    const restored = normalizeGalleryGroups(first).map((group) => group.id === 'restored-1' ? { ...group, name: '已改名' } : group)
+    const repeated = mergeGalleryGroups(restored, [incoming], valid, createId)
+    expect(repeated).toEqual(restored)
+    const updated = mergeGalleryGroups(repeated, [{ ...incoming, taskIds: ['a', 'b'] }], valid, createId)
+    expect(updated).toHaveLength(current.length + 1)
+    expect(updated.find((group) => group.id === 'same-name')?.taskIds).toEqual(['unrelated'])
+    expect(updated.find((group) => group.id === 'restored-1')).toMatchObject({ name: '已改名', taskIds: ['a', 'b'] })
   })
 })

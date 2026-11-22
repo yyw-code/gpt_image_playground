@@ -31,14 +31,17 @@ export function getTauriStorageLoadError() {
   return loadError
 }
 
-/** 立即写入所有待写的 key；写入串行进行，保证同一 key 的先后顺序 */
-export function flushTauriStorage() {
+/** 串行写回待保存的 key；传入必需 key 时强制落盘并传播它的错误，使依赖该记录的导入可以中止。 */
+export function flushTauriStorage(requiredKey?: string) {
   clearTimeout(timer)
   timer = undefined
+  if (requiredKey && loadError) return Promise.reject(loadError)
+  if (requiredKey) dirty.add(requiredKey)
   if (loadError) dirty.clear()
   const keys = [...dirty]
   dirty.clear()
   if (!keys.length) return writing
+  let requiredError: unknown
   writing = writing.then(async () => {
     for (const key of keys) {
       // 写入时读取最新值，期间又被修改也只会多写一次相同内容
@@ -47,13 +50,17 @@ export function flushTauriStorage() {
         if (value === undefined) await call('kv_remove', { key })
         else await call('kv_set', { key, value })
       } catch (err) {
+        if (key === requiredKey) requiredError = err
         console.error(`保存本地设置失败（${key}）：`, err)
         // 留到下一次写入（包括关闭窗口时）重试；这里不启动计时器，避免持续失败时反复重试
         dirty.add(key)
       }
     }
   })
-  return writing
+  if (!requiredKey) return writing
+  return writing.then(() => {
+    if (requiredError) throw requiredError
+  })
 }
 
 /** 关闭窗口或安装更新前写入，限时等待 */

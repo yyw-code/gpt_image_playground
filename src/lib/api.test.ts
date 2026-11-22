@@ -3,6 +3,7 @@ import { DEFAULT_PARAMS } from '../types'
 import { createDefaultOpenAIProfile, DEFAULT_IMAGES_MODEL, DEFAULT_SETTINGS as APP_DEFAULT_SETTINGS, normalizeSettings } from './apiProfiles'
 import { normalizePersistedState } from './persistedState'
 import { callImageApi } from './api'
+import * as canvasImage from './canvasImage'
 import { getApiErrorMessage, maybeAppendImageToolDroppedHint, maybeAppendStreamingHint } from './imageApiShared'
 
 // 普通 API 契约测试显式关闭 Codex；兼容模式用例单独开启，避免依赖产品默认开关。
@@ -69,6 +70,40 @@ describe('callImageApi', () => {
     const body = fetchMock.mock.calls.find(([url]) => String(url).includes('images/edits'))?.[1]?.body as FormData
     for (const key of ['size', 'quality', 'output_format', 'output_compression', 'moderation']) expect(body.has(key)).toBe(false)
     expect(body.has('image[]')).toBe(true)
+  })
+
+  it('混合 Agent 使用 Images 编辑时，multipart 保留主图、参考图的顺序和独立的遮罩文件', async () => {
+    // 三个 2×1 PNG 分别为红色主图、蓝色参考图，以及左侧透明的局部编辑遮罩。
+    const target = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8DwH4QBEfcD/ePF9e8AAAAASUVORK5CYII='
+    const reference = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGNgYPj/H4QBDfsD/Yde1YcAAAAASUVORK5CYII='
+    const mask = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADElEQVR4nGNggID/AAEIAQBNGY85AAAAAElFTkSuQmCC'
+    const prefix = 'data:image/png;base64,'
+    const readDataUrl = globalThis.fetch
+    // 主图已是 PNG，单独替代 Node 中不可用的 Canvas 重编码，保留真实的表单编解码。
+    const encodeTarget = vi.spyOn(canvasImage, 'imageDataUrlToPngBlob').mockImplementation(async (url) => (await readDataUrl(url)).blob())
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => String(url).startsWith('data:')
+      ? readDataUrl(url)
+      : Response.json({ data: [{ b64_json: target }] }))
+    const profile = createDefaultOpenAIProfile({ apiMode: 'images', codexCli: false, streamImages: false })
+    await callImageApi({
+      settings: normalizeSettings({ profiles: [profile], activeProfileId: profile.id }),
+      prompt: '参考蓝色，只修改红图的遮罩区域', params: DEFAULT_PARAMS,
+      inputImageDataUrls: [prefix + target, prefix + reference], maskDataUrl: prefix + mask,
+    })
+
+    expect(encodeTarget.mock.calls).toEqual([[prefix + target]])
+    const uploads = fetchMock.mock.calls.filter(([url]) => !String(url).startsWith('data:'))
+    expect(uploads).toHaveLength(1)
+    const [url, init] = uploads[0]
+    expect(String(url)).toMatch(/\/images\/edits$/)
+    const form = await new Request(url, init).formData()
+    const files = [...form.getAll('image[]'), ...form.getAll('mask')] as File[]
+    expect(files.map((file) => file.name)).toEqual(['input-1.png', 'input-2.png', 'mask.png'])
+    const originals = [target, reference, mask]
+    for (const [index, file] of files.entries()) {
+      const expected = await readDataUrl(prefix + originals[index])
+      expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array(await expected.arrayBuffer()))
+    }
   })
 
   it.each([false, true])('omits hidden Codex parameters from custom provider requests for edit=%s', async (edit) => {

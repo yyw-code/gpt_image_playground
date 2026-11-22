@@ -32,8 +32,8 @@ afterEach(() => {
   fetchMock.mockReset()
 })
 
-/** 挂载真实选择器，使用受控配置验证类型筛选、密钥填入及名称展示。 */
-function renderPicker(provider: ApiProfile['provider'] = 'openai') {
+/** 挂载真实选择器，区分生图与纯对话配置，验证候选筛选和选择结果。 */
+function renderPicker(provider: ApiProfile['provider'] = 'openai', requireImageGeneration = true) {
   const container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
@@ -41,7 +41,7 @@ function renderPicker(provider: ApiProfile['provider'] = 'openai') {
   /** 模拟画廊或 Agent 编辑入口保存用户明确选择的 Key。 */
   function Harness({ id, provider }: { id: string; provider: ApiProfile['provider'] }) {
     const [apiKey, setApiKey] = useState('')
-    return <SiteKeyPicker profile={{ ...profile, id, provider, apiKey }} onSelect={(value) => { select(value); setApiKey(value) }} />
+    return <SiteKeyPicker profile={{ ...profile, id, provider, apiKey }} requireImageGeneration={requireImageGeneration} onSelect={(value) => { select(value); setApiKey(value) }} />
   }
   /** 在同一实例中切换配置或生图类型，验证请求取消及候选隔离。 */
   const render = (id = profile.id, nextProvider = provider) => act(() => root!.render(<Harness id={id} provider={nextProvider} />))
@@ -78,6 +78,20 @@ describe('按名称选择主站个人密钥', () => {
     expect(p.container.querySelector('li button')?.textContent).toContain(key.name)
     expect(p.container.textContent).not.toContain('不可选密钥')
     expect(p.select).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('分组关闭生图时按当前用途筛选密钥，需要生图=%s', async (requireImageGeneration) => {
+    fetchMock.mockResolvedValue({ ...page, items: [{ ...key, allowImageGeneration: false }] })
+    const p = renderPicker('openai', requireImageGeneration)
+    await act(async () => p.container.querySelector('button')!.click())
+    const choice = p.container.querySelector<HTMLButtonElement>('li button')
+    if (requireImageGeneration) {
+      expect(choice).toBeNull()
+      expect(p.select).not.toHaveBeenCalled()
+    } else {
+      act(() => choice!.click())
+      expect(p.select).toHaveBeenCalledWith(key.key)
+    }
   })
 
   it.each(['openai', 'grok'] as const)('仅展示当前类型及原有兼容分组的可用密钥：%s', async (provider) => {

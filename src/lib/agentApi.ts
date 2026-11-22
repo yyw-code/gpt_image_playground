@@ -25,6 +25,8 @@ export interface AgentApiImageToolFailure {
 
 export interface AgentApiResult {
   responseId?: string
+  /** 已有可交付输出但回合失败时的原因；调用方应先保存图片，再结束回合。 */
+  responseError?: string
   text: string
   images: AgentApiResultImage[]
   outputItems: ResponsesApiResponse['output']
@@ -295,17 +297,30 @@ function applyUrlCitations(text: string, annotations: ResponseTextAnnotation[] |
   return output
 }
 
-function getStreamEventErrorMessage(event: Record<string, unknown>): string | null {
-  const error = event.error
-  if (isRecordValue(error)) {
-    const message = getStringValue(error, 'message')
-    if (message) return message
+/** 解析 Responses 整体失败状态；HTTP 和 SSE 均可在响应对象内返回错误或未完成的原因。 */
+function getAgentResponseError(value: unknown, eventStatus?: string): string | null {
+  if (!isRecordValue(value)) return null
+  const status = getStringValue(value, 'status') ?? eventStatus
+  const error = getErrorMessageFromValue(value.error)
+  if (error) return error
+  if (status === 'incomplete') {
+    const details = value.incomplete_details
+    const reason = isRecordValue(details) ? getStringValue(details, 'reason') : undefined
+    return reason ? `Agent 响应未完成：${reason}` : 'Agent 响应未完成'
   }
-  if (typeof error === 'string' && error.trim()) return error
+  if (status === 'cancelled') return '上游已取消 Agent 请求'
+  return status === 'failed' ? 'Agent 请求失败' : null
+}
 
+/** 优先传递 SSE 中的上游失败详情；可单独失败的搜索工具仍交给输出项处理。 */
+function getStreamEventErrorMessage(event: Record<string, unknown>): string | null {
   const type = getStringValue(event, 'type')
-  if (type?.endsWith('.failed')) return getStringValue(event, 'message') ?? 'Agent 流式请求失败'
-  return null
+  if (type === 'response.web_search_call.failed') return null
+  const response = isRecordValue(event.response) ? event.response : {}
+  const error = getErrorMessageFromValue(response.error) ?? getErrorMessageFromValue(event.error)
+  if (error) return error
+  if (type === 'error' || type?.endsWith('.failed')) return getStringValue(event, 'message') ?? 'Agent 流式请求失败'
+  return getAgentResponseError(response, type?.replace(/^response\./, ''))
 }
 
 function getErrorMessageFromValue(value: unknown): string | null {
@@ -376,28 +391,21 @@ function parseAgentConversationTitleXml(text: string) {
   return `${chars.slice(0, AGENT_TITLE_MAX_LENGTH - 3).join('')}...`
 }
 
+/** 提取响应中已产出的图片，跳过失败或仍在执行的工具项。 */
 function extractImages(payload: ResponsesApiResponse, fallbackMime: string): AgentApiResultImage[] {
   const images: AgentApiResultImage[] = []
 
   for (const item of payload.output ?? []) {
-    if (item.type !== 'image_generation_call') continue
-
-    const b64 = getResponsesImageResultBase64(item.result)
-    if (!b64) continue
-    images.push({
-      toolCallId: typeof item.id === 'string' ? item.id : undefined,
-      action: typeof item.action === 'string' ? item.action : undefined,
-      dataUrl: normalizeBase64Image(b64, fallbackMime),
-      actualParams: pickActualParams(item),
-      revisedPrompt: typeof item.revised_prompt === 'string' ? item.revised_prompt : undefined,
-    })
+    const image = extractImageFromOutputItem(item, fallbackMime)
+    if (image) images.push(image)
   }
 
   return images
 }
 
+/** 从图像工具的最终结果构造可保存图片；兼容省略 status 的完成事件。 */
 function extractImageFromOutputItem(item: ResponsesOutputItem, fallbackMime: string): AgentApiResultImage | null {
-  if (item.type !== 'image_generation_call') return null
+  if (item.type !== 'image_generation_call' || ['failed', 'incomplete', 'cancelled', 'in_progress', 'queued', 'generating'].includes(item.status ?? '')) return null
 
   const b64 = getResponsesImageResultBase64(item.result)
   if (!b64) return null
@@ -410,12 +418,36 @@ function extractImageFromOutputItem(item: ResponsesOutputItem, fallbackMime: str
   }
 }
 
+/** 规范化 HTTP 与 SSE 的响应快照并保留原始状态和失败详情。 */
 function normalizeResponsePayload(value: unknown): ResponsesApiResponse | null {
   if (!isRecordValue(value)) return null
   return {
     ...value,
     ...(typeof value.id === 'string' ? { id: value.id } : { id: undefined }),
     output: normalizeResponsesOutputItems(value.output),
+  }
+}
+
+/** 从终态快照交付文字、完整图片及错误；整轮失败且无可保存图片时直接抛出原因。 */
+function buildAgentResult(payload: ResponsesApiResponse, mime: string, streamedText = '', streamError?: string): AgentApiResult {
+  const images = extractImages(payload, mime)
+  const text = extractText(payload) || streamedText.trim()
+  let responseError = streamError ?? getAgentResponseError(payload)
+  if (responseError && !images.length) throw new Error(responseError)
+  const hasFunctionCall = payload.output?.some((item) => item.type === 'function_call')
+  const failedImage = payload.output?.find((item) => item.type === 'image_generation_call' && ['failed', 'incomplete', 'cancelled'].includes(item.status ?? ''))
+  if (!responseError && failedImage && !hasFunctionCall) {
+    responseError = getAgentResponseError(failedImage) ?? '内置 image_generation 工具调用失败'
+    if (!images.length && !text) throw new Error(responseError)
+  }
+  if (!images.length && !text && !hasFunctionCall) throw new Error('Agent 接口未返回文字、图片或工具调用')
+  return {
+    responseId: payload.id,
+    ...(responseError ? { responseError } : {}),
+    text,
+    images,
+    outputItems: payload.output,
+    rawResponsePayload: JSON.stringify(payload, null, 2),
   }
 }
 
@@ -431,20 +463,21 @@ function getStreamResponsePayload(event: Record<string, unknown>): ResponsesApiR
   return null
 }
 
+/** 按 SSE 接收图片、文本并触发对应回调；单图可借用批次项 ID 发布预览，断流时仅交付完整输出。 */
 async function parseAgentStreamResponse(
   response: Response,
   mime: string,
-  signal?: AbortSignal,
-  callerSignal?: AbortSignal,
-  onTextDelta?: (delta: string) => void,
-  onOutputItems?: (outputItems: ResponsesOutputItem[]) => void,
-  onImageToolStarted?: (event: { toolCallId: string; outputIndex?: number }) => void | Promise<void>,
-  onImagePartialImage?: (event: { toolCallId: string; image: string; partialImageIndex?: number; outputIndex?: number }) => void | Promise<void>,
-  onImageToolCompleted?: (image: AgentApiResultImage) => void | Promise<void>,
-  onImageToolFailed?: (event: AgentApiImageToolFailure) => void | Promise<void>,
+  signal: AbortSignal,
+  callerSignal: AbortSignal | undefined,
+  callbacks: Pick<Parameters<typeof callAgentResponsesImmediate>[0],
+    'onTextDelta' | 'onOutputItems' | 'onImageToolStarted' | 'onImagePartialImage' | 'onImageToolCompleted' | 'onImageToolFailed'>,
+  fallbackImageToolCallId?: string,
 ): Promise<AgentApiResult> {
   let completedPayload: ResponsesApiResponse | null = null
+  let responseId: string | undefined
+  let streamError: string | undefined
   const outputItems: ResponsesOutputItem[] = []
+  const finishedItems = new Set<ResponsesOutputItem>()
   let streamedText = ''
 
   const publishOutputItems = (items: ResponsesOutputItem[], outputIndices?: Array<number | undefined>) => {
@@ -467,7 +500,7 @@ async function parseAgentStreamResponse(
       if (index >= 0) outputItems[index] = item
       else outputItems.push(item)
     }
-    onOutputItems?.([...outputItems])
+    callbacks.onOutputItems?.([...outputItems])
   }
 
   const publishWebSearchStatus = (event: Record<string, unknown>, status: string, actionType?: string) => {
@@ -485,17 +518,17 @@ async function parseAgentStreamResponse(
     }
     if (index >= 0) outputItems[index] = next
     else outputItems.push(next)
-    onOutputItems?.([...outputItems])
+    callbacks.onOutputItems?.([...outputItems])
   }
 
   await readJsonServerSentEvents(response, async (event) => {
     const type = getStringValue(event, 'type')
 
     if (type === 'response.image_generation_call.partial_image') {
-      const toolCallId = getStringValue(event, 'item_id')
+      const toolCallId = getStringValue(event, 'item_id') ?? fallbackImageToolCallId
       const b64 = getStringValue(event, 'partial_image_b64')
       if (toolCallId && b64) {
-        await onImagePartialImage?.({
+        await callbacks.onImagePartialImage?.({
           toolCallId,
           image: normalizeBase64Image(b64, mime),
           partialImageIndex: getNumberValue(event, 'partial_image_index'),
@@ -526,13 +559,14 @@ async function parseAgentStreamResponse(
       const delta = getStringValue(event, 'delta')
       if (delta) {
         streamedText += delta
-        onTextDelta?.(delta)
+        callbacks.onTextDelta?.(delta)
       }
       return
     }
 
     const payload = getStreamResponsePayload(event)
     if (!payload) return
+    responseId = payload.id ?? responseId
 
     if (Array.isArray(payload.output)) {
       // `response.completed` uses the output array position as the implicit output index.
@@ -543,7 +577,7 @@ async function parseAgentStreamResponse(
     if (type === 'response.output_item.added') {
       const item = payload.output?.[0]
       if (item?.type === 'image_generation_call' && typeof item.id === 'string' && item.id) {
-        await onImageToolStarted?.({
+        await callbacks.onImageToolStarted?.({
           toolCallId: item.id,
           outputIndex: getNumberValue(event, 'output_index'),
         })
@@ -555,36 +589,70 @@ async function parseAgentStreamResponse(
       const item = payload.output?.[0]
       const imageFailure = getImageToolFailureFromOutputItem(event, item)
       if (imageFailure) {
-        await onImageToolFailed?.(imageFailure)
-        return
+        await callbacks.onImageToolFailed?.(imageFailure)
+      } else {
+        const image = item ? extractImageFromOutputItem(item, mime) : null
+        if (image) await callbacks.onImageToolCompleted?.(image)
       }
-
-      const image = item ? extractImageFromOutputItem(item, mime) : null
-      if (image) await onImageToolCompleted?.(image)
+      if (item) finishedItems.add(item)
       return
     }
 
-    if (type === 'response.completed' || isRecordValue(event.response)) {
+    // 兼容只推送完整 response 快照的代理，同时排除明确的开始/进行中事件。
+    const snapshot = isRecordValue(event.response) ? event.response : undefined
+    const unnamedSnapshot = !type && snapshot && !snapshot.status && payload.output?.some((item) =>
+      item.status === 'completed' || (item.type === 'message' && Boolean(item.content?.length)) ||
+      (item.type === 'image_generation_call' && Boolean(item.result)) || (item.type === 'function_call' && Boolean(item.arguments)),
+    )
+    if (type === 'response.completed' || snapshot?.status === 'completed' || unnamedSnapshot) {
       completedPayload = payload
     }
   }, {
     signals: [signal, callerSignal],
     formatErrorMessage: appendStreamingFormatHint,
-    getEventErrorMessage: getStreamEventErrorMessage,
+    getEventErrorMessage: (event) => {
+      const error = getStreamEventErrorMessage(event)
+      if (error) {
+        streamError = error
+        const snapshot = normalizeResponsePayload(event.response)
+        // 失败快照可能包含已产出的图片；也有网关仅在之前的逐项 done 里发过结果。
+        completedPayload = {
+          ...snapshot,
+          id: snapshot?.id ?? responseId,
+          output: snapshot?.output ?? [],
+        }
+      }
+      return error
+    },
+  }).catch((err: unknown) => {
+    if (streamError) return
+    if (!finishedItems.size || callerSignal?.aborted) throw err
+    streamError = err instanceof Error ? err.message : String(err)
   })
 
-  throwIfAborted(signal, callerSignal)
-  const payload: ResponsesApiResponse | null = completedPayload ?? (outputItems.length ? { output: outputItems } : null)
-  if (!payload) throw new Error('Agent 流式接口未返回最终响应数据')
-
-  const text = extractText(payload) || streamedText.trim()
-  return {
-    responseId: payload.id,
-    text,
-    images: extractImages(payload, mime),
-    outputItems: payload.output ?? [],
-    rawResponsePayload: JSON.stringify(payload, null, 2),
+  throwIfAborted(callerSignal)
+  if (!streamError) throwIfAborted(signal)
+  // 部分兼容接口只发送逐项 done；开始快照和未完成的工具不能作为完整响应。
+  if (!completedPayload && (!outputItems.length || outputItems.some((item) => !finishedItems.has(item)))) {
+    streamError ??= 'Agent 流式接口未返回最终响应数据'
   }
+  const payload: ResponsesApiResponse = completedPayload ?? { id: responseId, output: [...finishedItems] }
+  if (completedPayload) {
+    // 终态快照有时只带剩余失败项，或相同 ID 的图像项省略了先前已完整交付的结果。
+    const output = [...(payload.output ?? [])]
+    const omitted: ResponsesOutputItem[] = []
+    for (const item of finishedItems) {
+      if (item.type !== 'image_generation_call') continue
+      const result = getResponsesImageResultBase64(item.result)
+      if (!result) continue
+      const index = output.findIndex((candidate) => candidate.type === item.type && (candidate.id && item.id
+        ? candidate.id === item.id : getResponsesImageResultBase64(candidate.result) === result))
+      if (index < 0) omitted.push(item)
+      else if (!getResponsesImageResultBase64(output[index].result)) output[index] = item
+    }
+    payload.output = [...omitted, ...output]
+  }
+  return buildAgentResult(payload, mime, streamedText, streamError)
 }
 
 /** 原生 Agent 带图片工具的请求共享图片队列；混合模式纯文本推理不占图片槽位。 */
@@ -609,7 +677,7 @@ async function callAgentResponsesImmediate(opts: {
   onImageToolCompleted?: (image: AgentApiResultImage) => void | Promise<void>
   onImageToolFailed?: (event: AgentApiImageToolFailure) => void | Promise<void>
 }): Promise<AgentApiResult> {
-  const { settings, profile, imageProfile, params, input, maskDataUrl, signal, onTextDelta, onOutputItems, onImageToolStarted, onImagePartialImage, onImageToolCompleted, onImageToolFailed } = opts
+  const { settings, profile, imageProfile, params, input, maskDataUrl, signal } = opts
   const siteError = getSiteProfileError(profile) ?? (imageProfile ? getSiteProfileError(imageProfile) : null)
   if (siteError) throw new Error(siteError)
   const mime = MIME_MAP[params.output_format] || 'image/png'
@@ -646,21 +714,15 @@ async function callAgentResponsesImmediate(opts: {
       throw new Error(maybeAppendStreamingHint(errorMessage, response.status, profile.streamImages))
     }
 
-    if (profile.streamImages && isEventStreamResponse(response)) {
-      return await parseAgentStreamResponse(response, mime, controller.signal, signal, onTextDelta, onOutputItems, onImageToolStarted, onImagePartialImage, onImageToolCompleted, onImageToolFailed)
+    if (isEventStreamResponse(response)) {
+      return await parseAgentStreamResponse(response, mime, controller.signal, signal, opts)
     }
 
     const rawPayload = await response.json() as unknown
     const payload = normalizeResponsePayload(rawPayload)
     if (!payload) throw new Error('Agent 接口返回格式无效')
     throwIfAborted(controller.signal, signal)
-    return {
-      responseId: payload.id,
-      text: extractText(payload),
-      images: extractImages(payload, mime),
-      outputItems: payload.output,
-      rawResponsePayload: JSON.stringify(payload, null, 2),
-    }
+    return buildAgentResult(payload, mime)
   } finally {
     clearTimeout(timeoutId)
     signal?.removeEventListener('abort', abortFromCaller)
@@ -743,7 +805,7 @@ export async function callBatchImageSingle(opts: Parameters<typeof callBatchImag
   return enqueueImageRequest(() => callBatchImageSingleImmediate(opts), { signal: opts.signal, isCancelled: opts.isCancelled, onState: opts.onRequestState })
 }
 
-/** 获得槽位后执行 Agent 单图工具；站点和兼容通道约束画布比例，保留参考图、回调及独立超时。 */
+/** 获得槽位后发送单图请求并交付完整图片；局部编辑将遮罩绑定到首张参考图。 */
 async function callBatchImageSingleImmediate(opts: {
   profile: ApiProfile
   params: TaskParams
@@ -751,6 +813,7 @@ async function callBatchImageSingleImmediate(opts: {
   prompt: string
   referenceImageDataUrls: string[]
   referenceIds?: string[]
+  maskDataUrl?: string
   allowPromptRewrite?: boolean
   signal?: AbortSignal
   isCancelled?: () => boolean
@@ -760,6 +823,7 @@ async function callBatchImageSingleImmediate(opts: {
   onImageToolCompleted?: (image: AgentApiResultImage) => void | Promise<void>
 }): Promise<BatchImageCallResult> {
   const { profile, params, batchItemId, prompt, referenceImageDataUrls, referenceIds, allowPromptRewrite, signal, onImageToolStarted, onPartialImage, onImageToolCompleted } = opts
+  let completedImage: AgentApiResultImage | null = null
   const siteError = getSiteProfileError(profile)
   if (siteError) throw new Error(siteError)
   const mime = MIME_MAP[params.output_format] || 'image/png'
@@ -796,17 +860,8 @@ async function callBatchImageSingleImmediate(opts: {
       input = guardedPrompt
     }
 
-    // Build image_generation tool with current params
-    const tool: Record<string, unknown> = {
-      type: 'image_generation',
-      action: referenceImageDataUrls.length > 0 ? 'auto' : 'generate',
-      ...getImageRequestParameters(params, profile),
-    }
-    const imageModel = getImageGenerationModel(profile)
-    if (imageModel) tool.model = imageModel
-    if (profile.streamImages) {
-      tool.partial_images = profile.streamPartialImages ?? DEFAULT_STREAM_PARTIAL_IMAGES
-    }
+    const tool = createImageTool(params, profile, opts.maskDataUrl)
+    tool.action = referenceImageDataUrls.length > 0 ? 'auto' : 'generate'
 
     const body: Record<string, unknown> = {
       model: profile.model,
@@ -832,79 +887,45 @@ async function callBatchImageSingleImmediate(opts: {
       return { batchItemId, image: null, error: maybeAppendStreamingHint(maybeAppendImageToolDroppedHint(errorMsg), response.status, profile.streamImages) }
     }
 
-    // Handle streaming
-    if (profile.streamImages && isEventStreamResponse(response)) {
+    if (isEventStreamResponse(response)) {
       await onImageToolStarted?.()
-      let completedImage: AgentApiResultImage | null = null
-      let rawPayload: string | undefined
-
-      await readJsonServerSentEvents(response, async (event) => {
-        const type = getStringValue(event, 'type')
-
-        if (type === 'response.image_generation_call.partial_image') {
-          const b64 = getStringValue(event, 'partial_image_b64')
-          if (b64) {
-            await onPartialImage?.({
-              image: normalizeBase64Image(b64, mime),
-              partialImageIndex: getNumberValue(event, 'partial_image_index'),
-            })
-          }
-          return
-        }
-
-        if (type === 'response.output_item.done') {
-          const payload = getStreamResponsePayload(event)
-          const item = payload?.output?.[0]
-          if (item) {
-            const img = extractImageFromOutputItem(item, mime)
-            if (img) {
-              completedImage = img
-              await onImageToolCompleted?.(img)
-            }
-          }
-          return
-        }
-
-        if (type === 'response.completed' || isRecordValue(event.response)) {
-          const payload = getStreamResponsePayload(event)
-          if (payload) rawPayload = JSON.stringify(payload, null, 2)
-          if (!completedImage && payload) {
-            const images = extractImages(payload, mime)
-            if (images.length > 0) {
-              completedImage = images[0]
-              await onImageToolCompleted?.(completedImage)
-            }
-          }
-        }
-      }, {
-        signals: [controller.signal, signal],
-        formatErrorMessage: appendStreamingFormatHint,
-        getEventErrorMessage: getStreamEventErrorMessage,
-      })
-
+      const result = await parseAgentStreamResponse(response, mime, controller.signal, signal, {
+        onImagePartialImage: onPartialImage,
+        onImageToolCompleted: async (image) => {
+          if (completedImage) return
+          await onImageToolCompleted?.(image)
+          completedImage = image
+        },
+      }, batchItemId)
+      const image = completedImage ?? result.images[0] ?? null
+      if (image && !completedImage) await onImageToolCompleted?.(image)
       return {
         batchItemId,
-        image: completedImage,
-        error: completedImage ? null : '流式响应未返回图片',
-        rawResponsePayload: rawPayload,
+        image,
+        error: image ? null : result.responseError ?? '流式响应未返回图片',
+        rawResponsePayload: result.rawResponsePayload,
       }
     }
 
-    // Non-streaming
     const payload = normalizeResponsePayload(await response.json())
     if (!payload) throw new Error('图像接口返回格式无效')
-    const images = extractImages(payload, mime)
-    const image = images[0] ?? null
+    const result = buildAgentResult(payload, mime)
+    const image = result.images[0] ?? null
     if (image) await onImageToolCompleted?.(image)
     return {
       batchItemId,
       image,
-      error: image ? null : '接口未返回图片数据',
-      rawResponsePayload: JSON.stringify(payload, null, 2),
+      error: image ? null : result.responseError ?? '接口未返回图片数据',
+      rawResponsePayload: result.rawResponsePayload,
     }
   } catch (err) {
-    if (controller.signal.aborted || signal?.aborted) {
+    if (signal?.aborted) {
       return { batchItemId, image: null, error: '请求已取消' }
+    }
+    // 单图结果已收到且已交给调用方后，后续流错误不会使该图失效。
+    if (completedImage) return { batchItemId, image: completedImage, error: null }
+    if (controller.signal.aborted) {
+      return { batchItemId, image: null, error: createRequestTimeoutError(profile.timeout).message }
     }
     return { batchItemId, image: null, error: err instanceof Error ? err.message : String(err) }
   } finally {
