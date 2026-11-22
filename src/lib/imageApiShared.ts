@@ -23,10 +23,12 @@ export interface CallApiOptions {
   skipCodexCliSizePrompt?: boolean
   /** 返回任务是否已失效；分批生成在提交下一批前检查，避免继续产生费用。 */
   isCancelled?: () => boolean
-  /** 外部任务取消信号；等待中的图片请求可立即退出队列。 */
+  /** 任务取消信号，用于移出等待队列和中止已发送的 OpenAI 图片请求。 */
   signal?: AbortSignal
   /** 单图请求进入队列或实际执行时通知页面，序号相对于本次请求。 */
   onRequestState?: (event: { requestIndex: number; state: 'queued' | 'running' | 'finished'; position: number }) => void
+  /** Responses 已收到完整图项，停止任务层兜底计时，仍由请求层处理整条流的结束与失败。 */
+  onImageItemCompleted?: () => void
   /** 最终单图结果到达即通知；回调完成表示已保存，不包含流式预览。 */
   onImageResult?: (event: { requestIndex: number; result: CallApiResult }) => Promise<void>
   onFalRequestEnqueued?: (request: { requestId: string; endpoint: string }) => void

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useStore } from '../store'
 import { setUpdateModalOpen, useReleaseUpdates } from '../hooks/useReleaseUpdates'
 import { useTooltip } from '../hooks/useTooltip'
@@ -27,8 +27,8 @@ function isInstalledPwa() {
   return window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true
 }
 
-/** 显示工作台导航；站点模式隐藏应用安装、桌面下载和上游更新提示。 */
-export default function Header() {
+/** 显示工作台导航；大屏左栏与工作区共用开合状态，中等宽度的历史抽屉覆盖在原工作区上。 */
+export default function Header({ desktopHistory }: { desktopHistory?: { open: boolean; setOpen: (open: boolean) => void } }) {
   const appMode = useStore((s) => s.appMode)
   const setAppMode = useStore((s) => s.setAppMode)
   const setShowSettings = useStore((s) => s.setShowSettings)
@@ -49,8 +49,14 @@ export default function Header() {
   const [hintVisible, setHintVisible] = useState(false)
   const [scrollDirection, setScrollDirection] = useState<'up' | 'down'>('up')
   const [showHistoryModal, setShowHistoryModal] = useState(false)
-  const historyButtonRef = useRef<HTMLButtonElement>(null)
   const createConversation = useStore((s) => s.createAgentConversation)
+  const showHistoryDrawer = appMode === 'agent' && !desktopHistory && showHistoryModal
+  const pinnedHistory = Boolean(desktopHistory?.open)
+  const desktopAvailable = Boolean(desktopHistory)
+
+  useEffect(() => {
+    if (desktopAvailable || appMode !== 'agent') setShowHistoryModal(false)
+  }, [appMode, desktopAvailable])
 
   useEffect(() => {
     if (appMode === 'agent') {
@@ -199,13 +205,12 @@ export default function Header() {
                 </button>
               )}
             </h1>
-            {appMode === 'agent' && <div className="hidden sm:flex items-center gap-1 relative">
+            {appMode === 'agent' && !desktopHistory?.open && <div className="hidden sm:flex items-center gap-1 relative">
               <button
-                ref={historyButtonRef}
                 type="button"
-                onClick={() => setShowHistoryModal((visible) => !visible)}
+                onClick={() => desktopHistory ? desktopHistory.setOpen(true) : setShowHistoryModal((visible) => !visible)}
                 className="p-1.5 text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.04] rounded-lg transition-colors"
-                title="历史任务"
+                title={desktopHistory ? '展开历史对话' : '历史任务'}
               >
                 <HistoryIcon className="w-5 h-5" />
               </button>
@@ -220,9 +225,6 @@ export default function Header() {
               >
                 <EditIcon className="w-5 h-5" />
               </button>
-              {showHistoryModal && (
-                <HistoryModal onClose={() => setShowHistoryModal(false)} ignoreOutsideClickRef={historyButtonRef} />
-              )}
             </div>}
           </div>
           {appMode === 'agent' && activeConversation && (
@@ -230,8 +232,9 @@ export default function Header() {
               <button
                 type="button"
                 onClick={() => {
-                  setShowHistoryModal(true)
-                  // Use setTimeout to ensure HistoryModal is mounted before setting editing id
+                  if (desktopHistory) desktopHistory.setOpen(true)
+                  else setShowHistoryModal(true)
+                  // 等历史面板挂载后再聚焦对应的标题输入框。
                   setTimeout(() => {
                     useStore.getState().setAgentEditingConversationId(activeConversation.id)
                   }, 0)
@@ -362,6 +365,12 @@ export default function Header() {
           </div>
         </div>
       </header>
+      {showHistoryDrawer && <button type="button" tabIndex={-1} aria-label="关闭历史抽屉" onClick={() => setShowHistoryModal(false)} className="fixed inset-0 z-40 bg-black/50" />}
+      {(pinnedHistory || showHistoryDrawer) && (
+        <aside aria-label="历史对话" className={`fixed bottom-0 left-0 flex flex-col border-r border-gray-200 bg-white dark:border-white/[0.08] dark:bg-gray-950 ${pinnedHistory ? 'agent-history-sidebar z-30' : 'safe-area-top top-0 z-50 w-80 max-w-[85vw] shadow-2xl'}`}>
+          <HistoryModal pinned={pinnedHistory} onClose={() => desktopHistory ? desktopHistory.setOpen(false) : setShowHistoryModal(false)} />
+        </aside>
+      )}
       
       {/* Hint for sliding down */}
       <div className={`fixed top-0 left-0 right-0 z-30 flex justify-center pointer-events-none transition-all duration-300 ease-in-out sm:hidden ${appMode === 'agent' && hintVisible && !agentMobileHeaderVisible ? 'translate-y-[env(safe-area-inset-top,0px)] opacity-100' : '-translate-y-full opacity-0'}`}>

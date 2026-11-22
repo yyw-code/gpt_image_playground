@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react'
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { removeMultipleTasks, useStore } from '../store'
 import type { AgentConversation } from '../types'
 import { getAgentConversationTaskIds, getConversationSearchText } from '../lib/agentConversationState'
 import { useTooltip } from '../hooks/useTooltip'
-import { CloseIcon, EditIcon, TrashIcon } from './icons'
+import { EditIcon, SidebarLeftIcon, TrashIcon } from './icons'
 import ViewportTooltip from './ViewportTooltip'
 
 function HistoryActionButton({
@@ -79,13 +79,15 @@ function formatDetailTime(value: number) {
 
 type HistoryModalProps = {
   onClose: () => void
-  ignoreOutsideClickRef?: RefObject<HTMLElement | null>
+  pinned: boolean
 }
 
-export default function HistoryModal({ onClose, ignoreOutsideClickRef }: HistoryModalProps) {
+/** 管理本机 Agent 历史；常驻左栏和覆盖抽屉共用分组、搜索和删除规则。 */
+export default function HistoryModal({ onClose, pinned }: HistoryModalProps) {
   const conversations = useStore((s) => s.agentConversations)
   const activeConversationId = useStore((s) => s.activeAgentConversationId)
   const setActiveConversationId = useStore((s) => s.setActiveAgentConversationId)
+  const createConversation = useStore((s) => s.createAgentConversation)
   const renameConversation = useStore((s) => s.renameAgentConversation)
   const deleteConversation = useStore((s) => s.deleteAgentConversation)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
@@ -120,14 +122,15 @@ export default function HistoryModal({ onClose, ignoreOutsideClickRef }: History
   const filteredConversations = useMemo(() => {
     const query = searchQuery.trim().toLocaleLowerCase()
     if (!query) return sortedConversations
-    return sortedConversations.filter((conversation) => getConversationSearchText(conversation).includes(query))
-  }, [searchQuery, sortedConversations])
+    return sortedConversations.filter((conversation) => conversation.id === editingId || getConversationSearchText(conversation).includes(query))
+  }, [searchQuery, sortedConversations, editingId])
 
+  /** 恢复所选会话的独立草稿；常驻历史保持展开以便继续切换。 */
   const handleSelect = (id: string) => {
     if (editingId) return
     setAppMode('agent')
     setActiveConversationId(id)
-    onClose()
+    if (!pinned) onClose()
   }
 
   const startRename = (e: React.MouseEvent, id: string, currentTitle: string) => {
@@ -154,6 +157,7 @@ export default function HistoryModal({ onClose, ignoreOutsideClickRef }: History
     }
   }
 
+  /** 请求确认删除指定会话，只有显式选择时才删除关联任务和图片。 */
   const handleDelete = (e: React.MouseEvent, id: string) => {
     e.stopPropagation()
     const targetConversation = conversations.find((item) => item.id === id) ?? null
@@ -179,30 +183,22 @@ export default function HistoryModal({ onClose, ignoreOutsideClickRef }: History
       action: async (deleteGeneratedImages = false) => {
         if (deleteGeneratedImages && relatedTaskIds.length > 0) await removeMultipleTasks(relatedTaskIds)
         deleteConversation(id)
-        if (conversations.length <= 1) {
+        if (!pinned && conversations.length <= 1) {
           onClose()
         }
       },
     })
   }
 
-  const modalRef = useRef<HTMLDivElement>(null)
-
   useEffect(() => {
-    const handleInteract = (e: MouseEvent | TouchEvent) => {
-      if (confirmDialogOpen) return
-      if (ignoreOutsideClickRef?.current?.contains(e.target as Node)) return
-      if (modalRef.current && !modalRef.current.contains(e.target as Node)) {
-        onClose()
-      }
+    if (pinned || confirmDialogOpen || editingId) return
+    // 删除确认与标题编辑拥有各自的 Esc 行为，正常浏览时才关闭抽屉。
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) onClose()
     }
-    document.addEventListener('mousedown', handleInteract, { capture: true })
-    document.addEventListener('touchstart', handleInteract, { capture: true })
-    return () => {
-      document.removeEventListener('mousedown', handleInteract, { capture: true })
-      document.removeEventListener('touchstart', handleInteract, { capture: true })
-    }
-  }, [confirmDialogOpen, ignoreOutsideClickRef, onClose])
+    document.addEventListener('keydown', handleEscape)
+    return () => document.removeEventListener('keydown', handleEscape)
+  }, [confirmDialogOpen, editingId, onClose, pinned])
 
   // Group by time
   const groups: Record<string, AgentConversation[]> = {}
@@ -213,21 +209,31 @@ export default function HistoryModal({ onClose, ignoreOutsideClickRef }: History
   }
 
   return (
-    <div 
-      ref={modalRef}
-      className="absolute top-12 left-0 w-80 sm:w-96 max-w-[calc(100vw-2rem)] max-h-[70vh] bg-white dark:bg-[#1c1c1e] rounded-xl shadow-2xl overflow-hidden flex flex-col border border-gray-200 dark:border-white/10 z-50 text-gray-900 dark:text-gray-200 animate-dropdown-down"
-    >
+    <div className="flex h-full min-h-0 flex-col text-gray-900 dark:text-gray-200">
+      <div className="shrink-0 px-4 pt-4">
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-sm font-semibold">历史对话</h2>
+          <HistoryActionButton tooltip="收起历史对话" onClick={onClose} className="rounded-lg p-1.5 text-gray-500 hover:bg-gray-100 dark:hover:bg-white/10">
+            <SidebarLeftIcon className="h-4 w-4" />
+          </HistoryActionButton>
+        </div>
+        <button type="button" onClick={() => {
+          setSearchQuery('')
+          createConversation()
+          if (!pinned) onClose()
+        }} className="flex w-full items-center gap-2 rounded-lg border border-gray-200 px-3 py-2 text-sm font-medium hover:bg-gray-100 dark:border-white/10 dark:hover:bg-white/10">
+          <EditIcon className="h-4 w-4" />新对话
+        </button>
+      </div>
       <div className="flex items-center justify-between p-3 border-b border-gray-200 dark:border-white/10 shrink-0">
         <input 
           type="text" 
           placeholder="搜索聊天..." 
+          aria-label="搜索聊天"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           className="flex-1 bg-transparent border-none outline-none text-sm px-2 text-gray-900 dark:text-white placeholder-gray-400"
         />
-        <HistoryActionButton tooltip="关闭" onClick={onClose} className="p-1 hover:bg-gray-100 dark:hover:bg-white/10 rounded-lg text-gray-500 dark:text-gray-400 transition-colors">
-          <CloseIcon className="w-4 h-4" />
-        </HistoryActionButton>
       </div>
       <div className="flex-1 overflow-y-auto p-2 space-y-1 overscroll-contain">
         {filteredConversations.length === 0 && (
@@ -240,7 +246,7 @@ export default function HistoryModal({ onClose, ignoreOutsideClickRef }: History
             {items.map(c => (
               <div 
                 key={c.id} 
-                className="group flex h-14 items-center justify-between gap-2 rounded-lg px-3 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors cursor-pointer"
+                className={`group flex h-14 items-center justify-between gap-2 rounded-lg px-3 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors cursor-pointer ${c.id === activeConversationId ? 'bg-gray-100 dark:bg-white/[0.07]' : ''}`}
                 onClick={() => handleSelect(c.id)}
               >
                 <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -259,14 +265,14 @@ export default function HistoryModal({ onClose, ignoreOutsideClickRef }: History
                       onBlur={confirmRename}
                     />
                   ) : (
-                    <div className="min-w-0 flex-1">
+                    <button type="button" aria-current={c.id === activeConversationId ? 'true' : undefined} aria-label={c.title} className="min-w-0 flex-1 text-left">
                       <div className={`text-sm truncate ${c.id === activeConversationId ? 'text-gray-900 dark:text-white font-medium' : 'text-gray-600 dark:text-gray-300'}`}>
                         {c.title}
                       </div>
                       <div className="hidden sm:block mt-0.5 text-[11px] leading-none text-gray-500">
                         {formatDetailTime(c.updatedAt)}
                       </div>
-                    </div>
+                    </button>
                   )}
                 </div>
                 <div className={`flex shrink-0 items-center justify-end gap-1 overflow-hidden transition-all duration-150 ${editingId === c.id ? 'w-7 opacity-100' : 'w-0 opacity-0 group-hover:w-16 group-hover:opacity-100 group-focus-within:w-16 group-focus-within:opacity-100'}`}>

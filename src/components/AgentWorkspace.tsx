@@ -71,12 +71,20 @@ function ChatImageThumb({ imageId, imageIndex, maskImageId, round }: { imageId: 
   )
 }
 
-function AgentStreamingCursor() {
+/** 首个可展示的文本或图片到达前，用轮次开始时间显示等待时长，卸载后停止计时。 */
+function AgentWaitingStatus({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000))
   return (
-    <span
-      aria-label="正在生成"
-      className="ml-1 inline-block h-2 w-2 animate-pulse rounded-full bg-blue-500 align-baseline dark:bg-blue-400"
-    />
+    <span className="inline-flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
+      <span aria-hidden="true" className="h-2 w-2 animate-pulse rounded-full bg-blue-500 dark:bg-blue-400" />
+      等待 Agent 回复
+      <span className="tabular-nums">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
+    </span>
   )
 }
 
@@ -113,8 +121,8 @@ function getPageScrollTop() {
   return window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0
 }
 
-/** 展示当前 Agent 分支；失败原因、已返回的正文与已保存的图片可以同时查看。 */
-export default function AgentWorkspace() {
+/** 展示当前 Agent 分支；大屏交由常驻历史管理会话，窄屏保留原有抽屉。 */
+export default function AgentWorkspace({ desktopHistory = false }: { desktopHistory?: boolean }) {
   const conversations = useStore((s) => s.agentConversations)
   const conversationsLoaded = useStore((s) => s.agentConversationsLoaded)
   const activeConversationId = useStore((s) => s.activeAgentConversationId)
@@ -622,12 +630,12 @@ export default function AgentWorkspace() {
       )}
 
       {/* Mobile Left Sidebar Overlay Backdrop */}
-      {!sidebarCollapsed && (
+      {!desktopHistory && !sidebarCollapsed && (
         <div className="fixed inset-0 z-40 bg-black/50 lg:hidden" onClick={() => setSidebarCollapsed(true)} />
       )}
       
       {/* Left Sidebar */}
-      <aside className={`fixed inset-y-0 left-0 z-50 flex w-4/5 max-w-[320px] flex-col border-r border-gray-200 bg-white/95 shadow-2xl backdrop-blur transition-transform duration-300 dark:border-white/[0.08] dark:bg-gray-950/95 lg:hidden ${!sidebarCollapsed ? 'translate-x-0' : '-translate-x-full'}`}>
+      {!desktopHistory && <aside inert={sidebarCollapsed} className={`fixed inset-y-0 left-0 z-50 flex w-4/5 max-w-[320px] flex-col border-r border-gray-200 bg-white/95 shadow-2xl backdrop-blur transition-transform duration-300 dark:border-white/[0.08] dark:bg-gray-950/95 lg:hidden ${!sidebarCollapsed ? 'translate-x-0' : '-translate-x-full'}`}>
         <div className="pl-[max(1rem,env(safe-area-inset-left))] flex h-full min-h-0 w-full flex-col">
           <div className="safe-area-top shrink-0">
             <div className="flex h-14 items-center justify-between gap-2 px-4">
@@ -714,7 +722,7 @@ export default function AgentWorkspace() {
           })}
         </div>
         </div>
-      </aside>
+      </aside>}
 
       {/* Center Chat Area */}
       <section className="min-w-0 flex-1 flex flex-col relative">
@@ -891,7 +899,7 @@ export default function AgentWorkspace() {
                                   />
                                 </div>
                               )
-                            }) : isStreamingAssistant ? <AgentStreamingCursor /> : null}
+                            }) : isStreamingAssistant ? <AgentWaitingStatus startedAt={message.createdAt} /> : null}
                           </>
                         ) : parts.some((part) => part.type === 'mention') ? (
                           <div className="whitespace-pre-wrap break-words">
@@ -1032,14 +1040,7 @@ export default function AgentWorkspace() {
                           <span className="text-blue-600 dark:text-blue-400 font-semibold">Agent</span> <span className="ml-1 font-normal opacity-60">· 第 {round.index} 轮</span>
                         </div>
                         <div className="flex items-center gap-3 text-sm text-gray-500 dark:text-gray-400">
-                          <span className="inline-flex items-center gap-1.5">
-                            <span>正在生成回复</span>
-                            <span className="flex gap-1">
-                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
-                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current [animation-delay:150ms]" />
-                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current [animation-delay:300ms]" />
-                            </span>
-                          </span>
+                          <AgentWaitingStatus startedAt={round.createdAt} />
                         </div>
                       </article>
                     </div>
@@ -1053,6 +1054,7 @@ export default function AgentWorkspace() {
 
         <button
           onClick={scrollToAgentBottom}
+          data-agent-scroll-bottom
           className={`fixed bottom-[calc(var(--input-bar-clearance,12rem)+1.5rem)] left-1/2 -translate-x-1/2 z-30 flex h-10 w-10 items-center justify-center rounded-full bg-white/90 backdrop-blur shadow-[0_2px_12px_rgba(0,0,0,0.1)] border border-gray-200/50 text-gray-500 transition-all duration-300 hover:bg-gray-50 hover:text-gray-800 dark:border-white/[0.08] dark:bg-gray-800/90 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-gray-200 ${
             !isScrolledToBottom && activeMessages.length > 0 ? 'translate-y-0 opacity-100' : 'translate-y-4 opacity-0 pointer-events-none'
           }`}

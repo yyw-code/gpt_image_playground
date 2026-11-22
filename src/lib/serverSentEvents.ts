@@ -2,13 +2,16 @@ export interface ReadJsonServerSentEventsOptions {
   signals?: Array<AbortSignal | undefined>
   formatErrorMessage?: (message: string) => string
   getEventErrorMessage?: (event: Record<string, unknown>) => string | null
+  /** JSON 事件处理完成后判断是否已到协议终态，随后释放连接。 */
+  isTerminalEvent?: (event: Record<string, unknown>) => boolean
 }
 
 export function isEventStreamResponse(response: Response): boolean {
   return response.headers.get('Content-Type')?.toLowerCase().includes('text/event-stream') ?? false
 }
 
-export function parseServerSentEventBlock(block: string): string | null {
+/** 合并当前事件的数据行，可为流读取器保留协议结束标记。 */
+export function parseServerSentEventBlock(block: string, includeDone = false): string | null {
   const dataLines: string[] = []
   for (const line of block.split(/\r?\n/)) {
     if (!line || line.startsWith(':')) continue
@@ -17,7 +20,7 @@ export function parseServerSentEventBlock(block: string): string | null {
   }
 
   const data = dataLines.join('\n').trim()
-  if (!data || data === '[DONE]') return null
+  if (!data || (!includeDone && data === '[DONE]')) return null
   return data
 }
 
@@ -27,6 +30,7 @@ export function throwIfAborted(...signals: Array<AbortSignal | undefined>) {
   throw signal.reason instanceof Error ? signal.reason : new DOMException('请求已停止', 'AbortError')
 }
 
+/** 按序交付 JSON 事件，收到协议终态便释放响应体，主动中止及协议错误向调用方传播。 */
 export async function readJsonServerSentEvents(
   response: Response,
   onEvent: (event: Record<string, unknown>) => void | Promise<void>,
@@ -35,6 +39,7 @@ export async function readJsonServerSentEvents(
   if (!response.body) throw new Error('接口未返回可读取的流式响应')
 
   const signals = options.signals ?? []
+  throwIfAborted(...signals)
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
@@ -42,12 +47,13 @@ export async function readJsonServerSentEvents(
   const cancelReader = () => {
     void reader.cancel().catch(() => undefined)
   }
-  throwIfAborted(...signals)
   for (const signal of signals) signal?.addEventListener('abort', cancelReader, { once: true })
 
+  /** 返回 true 表示当前块已结束整条流。 */
   const processBlock = async (block: string) => {
     if (block.split(/\r?\n/).some((line) => line.startsWith('data:'))) hasDataLine = true
-    const data = parseServerSentEventBlock(block)
+    const data = parseServerSentEventBlock(block, true)
+    if (data === '[DONE]') return true
     if (!data) return
 
     let event: unknown
@@ -64,6 +70,7 @@ export async function readJsonServerSentEvents(
     throwIfAborted(...signals)
     await onEvent(event as Record<string, unknown>)
     throwIfAborted(...signals)
+    return options.isTerminalEvent?.(event as Record<string, unknown>)
   }
 
   try {
@@ -79,7 +86,7 @@ export async function readJsonServerSentEvents(
         const block = buffer.slice(0, separatorIndex)
         const separator = buffer.match(/\r?\n\r?\n/)?.[0] ?? '\n\n'
         buffer = buffer.slice(separatorIndex + separator.length)
-        await processBlock(block)
+        if (await processBlock(block)) return
         separatorIndex = buffer.search(/\r?\n\r?\n/)
       }
     }
@@ -93,5 +100,7 @@ export async function readJsonServerSentEvents(
     }
   } finally {
     for (const signal of signals) signal?.removeEventListener('abort', cancelReader)
+    cancelReader()
+    reader.releaseLock()
   }
 }

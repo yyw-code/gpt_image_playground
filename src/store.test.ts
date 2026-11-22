@@ -6445,6 +6445,45 @@ describe('agent built-in image tool failure', () => {
     })
   })
 
+  it.each(['原生返回错误', '混合抛出错误'])('同批另一张仍在请求时，已限流的卡片立即结束计时（%s）', async (mode) => {
+    const hybrid = mode === '混合抛出错误'
+    const textProfile = { ...responsesProfile, streamImages: false }
+    const imageProfile = createDefaultOpenAIProfile({ id: 'image', apiMode: 'images', apiKey: 'fixture' })
+    useStore.setState({ settings: normalizeSettings({
+      ...useStore.getState().settings, profiles: [textProfile, imageProfile], agentProfiles: undefined,
+      activeProfileId: textProfile.id, agentApiConfigMode: hybrid ? 'hybrid' : 'native',
+      agentTextProfileId: textProfile.id, agentImageProfileId: hybrid ? imageProfile.id : textProfile.id,
+    }) })
+    const waiting = deferred<void>()
+    const reason = 'HTTP 429 请求过多'
+    vi.mocked(callAgentResponsesApi).mockResolvedValueOnce({ text: '', images: [], outputItems: [{
+      type: 'function_call', name: 'generate_image_batch', call_id: 'batch',
+      arguments: JSON.stringify({ images: [{ id: 'limited', prompt: 'limited' }, { id: 'slow', prompt: 'slow' }] }),
+    }] })
+    vi.mocked(callBatchImageSingle).mockImplementation(async (opts) => {
+      if (opts.batchItemId === 'slow') await waiting.promise
+      return { batchItemId: opts.batchItemId, image: null, error: reason }
+    })
+    vi.mocked(callImageApi).mockImplementation(async (opts) => {
+      if (opts.prompt === 'slow') await waiting.promise
+      throw new Error(reason)
+    })
+    await submitAgentMessage()
+    try {
+      await vi.waitFor(() => expect(useStore.getState().tasks.find((item) => item.agentBatchItemId === 'limited')).toMatchObject({
+        status: 'error', error: reason, finishedAt: expect.any(Number),
+      }))
+      expect(useStore.getState().tasks.find((item) => item.agentBatchItemId === 'slow')?.status).toBe('running')
+      expect(useStore.getState().agentConversations[0].rounds[0].status).toBe('running')
+    } finally {
+      stopAgentResponse()
+      waiting.resolve()
+    }
+    await vi.waitFor(() => expect(useStore.getState().agentConversations[0].rounds[0].error).toBe('已停止生成。'))
+    expect(useStore.getState().tasks.find((item) => item.agentBatchItemId === 'limited')?.error).toBe(reason)
+    expect(useStore.getState().tasks.find((item) => item.agentBatchItemId === 'slow')?.error).toBe('已停止生成。')
+  })
+
   it('整轮图片失败时保留接口原因，不会自动再次生图', async () => {
     vi.mocked(callAgentResponsesApi).mockResolvedValueOnce({
       text: '', images: [], outputItems: [{
@@ -7484,6 +7523,60 @@ describe('task failure notification', () => {
 
     expect(showBrowserNotification).toHaveBeenCalledOnce()
     expect(showBrowserNotification).toHaveBeenCalledWith('图像生成失败', { body: '请回到应用查看详情。', tag: 'task-failure' })
+  })
+
+  it.each([true, false])('网络已经返回最终图时，慢速本地保存不触发超时（增量回调 %s）', async (incremental) => {
+    const db = await import('./lib/db')
+    const save = db.storeImageWithSize
+    const ready = deferred<void>()
+    const finish = deferred<void>()
+    const write = vi.spyOn(db, 'storeImageWithSize').mockImplementationOnce(async (...args) => {
+      ready.resolve()
+      await finish.promise
+      return save(...args)
+    })
+    vi.useFakeTimers()
+    try {
+      const profile = createDefaultOpenAIProfile({ id: 'slow-save-profile', apiKey: 'test-key', timeout: 1 })
+      useStore.setState({ settings: normalizeSettings({ ...useStore.getState().settings, profiles: [profile], activeProfileId: profile.id }) })
+      vi.mocked(callImageApi).mockImplementationOnce(async (opts) => {
+        const result = { images: ['data:image/png;base64,YQ=='] }
+        if (incremental) await opts.onImageResult?.({ requestIndex: 0, result })
+        return result
+      })
+      await submitTask()
+      await ready.promise
+      await vi.advanceTimersByTimeAsync(1200)
+      expect(useStore.getState().tasks[0]?.status).toBe('running')
+      finish.resolve()
+      await vi.waitFor(() => expect(useStore.getState().tasks[0]?.status).toBe('done'))
+      expect(useStore.getState().tasks[0]?.outputImages).toHaveLength(1)
+    } finally {
+      finish.resolve()
+      vi.useRealTimers()
+      write.mockRestore()
+    }
+  })
+
+  it('普通画廊保留 Responses 已完成图项，即使未收到整条响应结束事件', async () => {
+    const { callImageApi: realCall } = await vi.importActual<typeof import('./lib/api')>('./lib/api')
+    vi.mocked(callImageApi).mockImplementationOnce(realCall)
+    const profile = createDefaultOpenAIProfile({ ...responsesProfile, streamImages: true, timeout: 0.1 })
+    useStore.setState({ settings: normalizeSettings({ ...useStore.getState().settings, profiles: [profile], activeProfileId: profile.id }) })
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_item.done","item":{"type":"image_generation_call","id":"ok","result":"YWJj"}}\n\n'))
+      },
+    }), { headers: { 'Content-Type': 'text/event-stream' } })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response)
+    try {
+      await submitTask()
+      await vi.waitFor(() => expect(useStore.getState().tasks[0]?.status).toBe('done'))
+      expect(useStore.getState().tasks[0]?.outputImages).toHaveLength(1)
+      expect(fetchMock).toHaveBeenCalledOnce()
+    } finally {
+      fetchMock.mockRestore()
+    }
   })
 
   it('notifies a watchdog timeout once and ignores the late request failure', async () => {

@@ -609,6 +609,8 @@ async function parseAgentStreamResponse(
     }
   }, {
     signals: [signal, callerSignal],
+    // 只有 Responses 整体终态能结束读取；单个工具或输出项完成后仍可能继续到图。
+    isTerminalEvent: (event) => event.type === 'response.completed' || (isRecordValue(event.response) && event.response.status === 'completed'),
     formatErrorMessage: appendStreamingFormatHint,
     getEventErrorMessage: (event) => {
       const error = getStreamEventErrorMessage(event)

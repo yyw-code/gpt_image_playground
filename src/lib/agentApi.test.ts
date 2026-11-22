@@ -229,6 +229,25 @@ describe('callAgentResponsesApi', () => {
     expect(result.text).toBe('complete')
   })
 
+  it.each(['response.completed', '[DONE]'])('终态 %s 到达但网关持续保活时，立即返回已完成回复', async (terminal) => {
+    const cancel = vi.fn()
+    const item = { type: 'message', content: [{ type: 'output_text', text: '完成' }] }
+    const events = [
+      JSON.stringify({ type: 'response.output_item.done', item }),
+      terminal === '[DONE]' ? terminal : JSON.stringify({ type: terminal, response: { output: [item] } }),
+    ]
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new ReadableStream({
+      start(controller) {
+        for (const event of events) controller.enqueue(new TextEncoder().encode('data: ' + event + '\n\n'))
+      },
+      cancel,
+    }), { headers: { 'Content-Type': 'text/event-stream' } }))
+    await expect(callAgentResponsesApi({ settings: DEFAULT_SETTINGS, params: DEFAULT_PARAMS, input: 'test',
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true, timeout: 0.1 }),
+    })).resolves.toMatchObject({ text: '完成' })
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
   it('收到响应头后流式停顿时仍按超时中止，并给出中文原因', async () => {
     // 与浏览器一致：信号中止后，读取中的响应体以 signal.reason 报错
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {

@@ -34,6 +34,59 @@ describe('API error hints', () => {
 })
 
 describe('callImageApi', () => {
+  it.each(['images', 'responses'] as const)('画廊 %s 收到协议终态后释放仍打开的流并交付所有最终图', async (apiMode) => {
+    const first = { type: 'image_generation_call', id: 'first', result: 'YWJj' }
+    const second = { type: 'image_generation_call', id: 'second', result: 'ZGVm' }
+    const events = apiMode === 'images'
+      ? [{ object: 'image.generation.result', data: [{ b64_json: first.result }, { b64_json: second.result }] }]
+      : [{ type: 'response.output_item.done', item: first }, { type: 'response.completed', response: { output: [second] } }]
+    const cancel = vi.fn()
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')))
+      },
+      cancel,
+    }), { headers: { 'Content-Type': 'text/event-stream' } })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(response)
+    const profile = createDefaultOpenAIProfile({ apiMode, streamImages: true, timeout: 0.1 })
+    const result = await callImageApi({ settings: normalizeSettings({ profiles: [profile] }), params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat' })
+    expect(result.images).toEqual(['data:image/png;base64,YWJj', 'data:image/png;base64,ZGVm'])
+    expect(cancel).toHaveBeenCalledOnce()
+  }, 1000)
+
+  it.each(['images', 'responses'] as const)('画廊 %s 运行中取消会断开请求并保留调用者的原因', async (apiMode) => {
+    const caller = new AbortController()
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+      const signal = init!.signal!
+      return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    })
+    const profile = createDefaultOpenAIProfile({ apiMode, streamImages: true, timeout: 0.2 })
+    const pending = callImageApi({ settings: normalizeSettings({ profiles: [profile] }), params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat', signal: caller.signal })
+    const rejected = expect(pending).rejects.toThrow('本轮已停止')
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
+    caller.abort(new DOMException('本轮已停止', 'AbortError'))
+    await rejected
+    expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true)
+  })
+
+  it.each(['error', 'timeout', 'disconnect', 'preview', 'done'] as const)('画廊 Responses 逐项完成后正确处理 %s', async (ending) => {
+    const item = { type: 'response.output_item.done', item: { type: 'image_generation_call', id: 'img', result: 'YWJj' } }
+    const preview = { type: 'response.image_generation_call.partial_image', partial_image_b64: 'YWJj' }
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        const last = ending === 'error' ? 'data: {"type":"response.failed","response":{"error":{"message":"上游拒绝"}}}\n\n'
+          : ending === 'done' || ending === 'preview' ? 'data: [DONE]\n\n' : ''
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(ending === 'preview' ? preview : item)}\n\n${last}`))
+        if (ending === 'disconnect') setTimeout(() => controller.error(new TypeError('模拟断流')), 10)
+      },
+    }), { headers: { 'Content-Type': 'text/event-stream' } })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(response)
+    const profile = createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true, timeout: 0.1 })
+    const pending = callImageApi({ settings: normalizeSettings({ profiles: [profile] }), params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat' })
+    if (ending === 'error') await expect(pending).rejects.toThrow('上游拒绝')
+    else if (ending === 'preview') await expect(pending).rejects.toThrow('最终图片')
+    else expect((await pending).images).toEqual(['data:image/png;base64,YWJj'])
+  }, 1000)
   it.each([false, true])('sends explicit 2.6 complexity and preserves image parameters for edit=%s', async (edit) => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => String(url).startsWith('data:')
       ? new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'Content-Type': 'image/png' } })

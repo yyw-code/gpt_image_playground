@@ -117,6 +117,7 @@ function getNumberValue(source: Record<string, unknown>, key: string): number | 
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
+/** 提取流式接口及 Responses 终态快照的错误，保留服务端原因。 */
 function getStreamEventErrorMessage(event: Record<string, unknown>): string | null {
   const error = event.error
   if (isRecordValue(error)) {
@@ -126,7 +127,14 @@ function getStreamEventErrorMessage(event: Record<string, unknown>): string | nu
   if (typeof error === 'string' && error.trim()) return error
 
   const type = getStringValue(event, 'type')
-  if (type?.endsWith('.failed')) {
+  if (type === 'error' || type?.endsWith('.failed') || type === 'response.incomplete') {
+    if (isRecordValue(event.response)) {
+      const detail = event.response.error ?? event.response.incomplete_details
+      if (isRecordValue(detail)) {
+        const message = getStringValue(detail, 'message') ?? getStringValue(detail, 'reason')
+        if (message) return message
+      }
+    }
     return getStringValue(event, 'message') ?? '流式请求失败'
   }
   return null
@@ -282,6 +290,7 @@ function eventToImageResponseItem(event: Record<string, unknown>): ImageResponse
   }
 }
 
+/** 读取单次 Images 生成或编辑，最终图或完整结果到达时结束，预览仅用于展示。 */
 async function parseImagesApiStreamResponse(
   response: Response,
   mime: string,
@@ -315,12 +324,14 @@ async function parseImagesApiStreamResponse(
     }
   }, {
     signals: [signal],
+    isTerminalEvent: (event) => event.object === 'image.generation.result' || event.object === 'image.edit.result'
+      || event.type === 'image_generation.completed' || event.type === 'image_edit.completed',
     formatErrorMessage: appendStreamingFormatHint,
     getEventErrorMessage: getStreamEventErrorMessage,
   })
 
   if (resultPayload) {
-    return parseImagesApiResponse(resultPayload, mime)
+    return parseImagesApiResponse(resultPayload, mime, signal)
   }
 
   if (!completedItems.length) {
@@ -373,10 +384,12 @@ function getResponsesStreamPayload(event: Record<string, unknown>): ResponsesApi
   return null
 }
 
+/** 合并逐项交付的最终图与整条响应，仅在传输中断时允许使用已经完整接收的图片。 */
 async function parseResponsesApiStreamResponse(
   response: Response,
   mime: string,
-  onPartialImage?: CallApiOptions['onPartialImage'],
+  opts: Pick<CallApiOptions, 'onPartialImage' | 'onImageItemCompleted' | 'signal'>,
+  signal: AbortSignal,
 ): Promise<CallApiResult> {
   let completedPayload: ResponsesApiResponse | null = null
   const outputItems: ResponsesOutputItem[] = []
@@ -386,7 +399,7 @@ async function parseResponsesApiStreamResponse(
     if (type === 'response.image_generation_call.partial_image') {
       const b64 = getStringValue(event, 'partial_image_b64')
       if (b64) {
-        onPartialImage?.({
+        opts.onPartialImage?.({
           image: normalizeBase64Image(b64, mime),
           partialImageIndex: getNumberValue(event, 'partial_image_index'),
         })
@@ -397,28 +410,38 @@ async function parseResponsesApiStreamResponse(
     const payload = getResponsesStreamPayload(event)
     if (!payload) return
 
-    if (type === 'response.output_item.done' && Array.isArray(payload.output)) {
-      outputItems.push(...payload.output)
+    if (type === 'response.output_item.done') {
+      for (const item of payload.output ?? []) {
+        if (item.type !== 'image_generation_call' || !getResponsesImageResultBase64(item.result)) continue
+        if (item.id && outputItems.some((existing) => existing.id === item.id)) continue
+        outputItems.push(item)
+        opts.onImageItemCompleted?.()
+      }
       return
     }
 
-    completedPayload = payload
+    if (type === 'response.completed') completedPayload = payload
   }, {
+    signals: [signal],
+    isTerminalEvent: (event) => event.type === 'response.completed',
     formatErrorMessage: appendStreamingFormatHint,
     getEventErrorMessage: getStreamEventErrorMessage,
+  }).catch((error: unknown) => {
+    // reader.read() 的断流或本地请求超时不应丢掉逐项最终图；主动停止和协议错误照常上报。
+    if (!outputItems.length || opts.signal?.aborted || !(error instanceof TypeError || signal.aborted)) throw error
   })
 
-  const payload = completedPayload ?? (outputItems.length ? { output: outputItems } : null)
-  if (!payload) throw new Error('流式接口未返回最终图片数据')
-
-  let imageResults: ReturnType<typeof parseResponsesImageResults>
-  try {
-    imageResults = parseResponsesImageResults(payload, mime)
-  } catch (err) {
-    const collectedImageItems = outputItems.filter((item) => getResponsesImageResultBase64(item.result))
-    if (collectedImageItems.length === 0) throw err
-    imageResults = parseResponsesImageResults({ output: collectedImageItems }, mime)
+  const payload = completedPayload as ResponsesApiResponse | null
+  if (!payload && !outputItems.length) throw new Error('流式接口未返回最终图片数据')
+  const output = [...(payload?.output ?? [])]
+  const omitted: ResponsesOutputItem[] = []
+  for (const item of outputItems) {
+    const index = output.findIndex((candidate) => candidate.type === item.type && (item.id && candidate.id
+      ? candidate.id === item.id : getResponsesImageResultBase64(candidate.result) === getResponsesImageResultBase64(item.result)))
+    if (index < 0) omitted.push(item)
+    else if (!getResponsesImageResultBase64(output[index].result)) output[index] = item
   }
+  const imageResults = parseResponsesImageResults({ ...payload, output: [...omitted, ...output] }, mime)
   const actualParams = mergeActualParams(imageResults[0]?.actualParams ?? {})
   return {
     images: imageResults.map((result) => result.image),
@@ -491,7 +514,15 @@ async function callImagesApiSingle(opts: CallApiOptions, profile: ApiProfile): P
   })
 }
 
-/** 获得槽位后提交 Images 请求；站点和兼容通道明确约束整张画布比例，超时不含排队。 */
+/** 将调用者的取消传给在途请求，保留中止原因；返回解除监听的方法。 */
+function forwardRequestAbort(controller: AbortController, signal?: AbortSignal) {
+  const abort = () => controller.abort(signal?.reason)
+  if (signal?.aborted) abort()
+  else signal?.addEventListener('abort', abort, { once: true })
+  return () => signal?.removeEventListener('abort', abort)
+}
+
+/** 获得槽位后提交 Images 请求；转发主动停止，超时不含排队。 */
 async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const { prompt: originalPrompt, params, inputImageDataUrls } = opts
   const aspectPrompt = usesImageAspectRatio(profile)
@@ -508,6 +539,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
   const paths = createOpenAICompatiblePaths()
 
   const controller = new AbortController()
+  const detachAbort = forwardRequestAbort(controller, opts.signal)
   const timeoutId = setTimeout(() => controller.abort(createRequestTimeoutError(profile.timeout)), profile.timeout * 1000)
 
   try {
@@ -615,6 +647,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
 
     return await parseImagesApiResponse(await response.json() as ImageApiResponse, mime, controller.signal)
   } finally {
+    detachAbort()
     clearTimeout(timeoutId)
   }
 }
@@ -1042,7 +1075,7 @@ async function callResponsesImageApiSingle(opts: CallApiOptions, profile: ApiPro
   })
 }
 
-/** 提交 Responses 图片工具；实测通道限定单次工具调用，保留目标比例，超时不自动重发。 */
+/** 提交 Responses 图片工具，保留目标比例并将超时及主动停止传至流读取器。 */
 async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const { prompt, params, inputImageDataUrls } = opts
   const requestPrompt = usesImageAspectRatio(profile)
@@ -1053,6 +1086,7 @@ async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: Api
   const useApiProxy = shouldUseApiProxy(profile.apiProxy, proxyConfig)
   const requestHeaders = createRequestHeaders(profile)
   const controller = new AbortController()
+  const detachAbort = forwardRequestAbort(controller, opts.signal)
   const timeoutId = setTimeout(() => controller.abort(createRequestTimeoutError(profile.timeout)), profile.timeout * 1000)
 
   try {
@@ -1094,7 +1128,7 @@ async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: Api
     }
 
     if (profile.streamImages && isEventStreamResponse(response)) {
-      return await parseResponsesApiStreamResponse(response, mime, opts.onPartialImage)
+      return await parseResponsesApiStreamResponse(response, mime, opts, controller.signal)
     }
 
     const payload = await response.json() as ResponsesApiResponse
@@ -1111,6 +1145,7 @@ async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: Api
       revisedPrompts: imageResults.map((result) => result.revisedPrompt),
     }
   } finally {
+    detachAbort()
     clearTimeout(timeoutId)
   }
 }

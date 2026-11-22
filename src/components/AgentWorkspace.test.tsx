@@ -20,6 +20,27 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
+it.each([false, true])('首个输出前显示等待耗时，回复到达后移除等待提示（已有助手占位 %s）', async (placeholder) => {
+  const started = Date.now() - 92_000
+  const user = { id: 'u', role: 'user' as const, roundId: 'r', content: '画图', createdAt: started }
+  const assistant = { id: 'a', role: 'assistant' as const, roundId: 'r', content: '', createdAt: started }
+  const conversation = {
+    id: 'c', title: '等待测试', createdAt: started, updatedAt: started, activeRoundId: 'r',
+    rounds: [{ id: 'r', index: 1, userMessageId: 'u', assistantMessageId: 'a', prompt: '画图', inputImageIds: [],
+      outputTaskIds: [], status: 'running' as const, error: null, createdAt: started, finishedAt: null }],
+    messages: placeholder ? [user, assistant] : [user],
+  }
+  useStore.setState({ appMode: 'agent', agentConversationsLoaded: true, activeAgentConversationId: 'c', tasks: [], agentConversations: [conversation] })
+  const mount = document.createElement('div')
+  document.body.append(mount)
+  root = createRoot(mount)
+  await act(async () => root.render(<AgentWorkspace />))
+  expect(mount.textContent).toMatch(/等待 Agent 回复1:3[23]/)
+  await act(async () => useStore.setState({ agentConversations: [{ ...conversation, messages: [user, { ...assistant, content: '回复来了' }] }] }))
+  expect(mount.textContent).toContain('回复来了')
+  expect(mount.textContent).not.toContain('等待 Agent 回复')
+})
+
 it.each(['请求失败：连接已断开', '模型已返回的正文'])('同一轮同时显示错误和已保存图片，兼容历史错误文本（%s）', async (content) => {
   useStore.setState({
     appMode: 'agent', agentConversationsLoaded: true, activeAgentConversationId: 'c',

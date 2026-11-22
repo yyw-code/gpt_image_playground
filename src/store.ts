@@ -2999,7 +2999,8 @@ async function executeAgentRound(
       })
     }
 
-    const pauseAgentImageTaskForRecovery = (toolCallId: string, err: unknown) => {
+    /** 保存可恢复任务的断线状态；同批其他图片仍在运行时，延后启动轮询以免提前续跑轮次。 */
+    const pauseAgentImageTaskForRecovery = (toolCallId: string, err: unknown, startPolling = true) => {
       const taskId = taskIdByToolCallId.get(toolCallId)
       if (!taskId || !isNetworkRecoverableError(err)) return false
       const latestTask = useStore.getState().tasks.find((task) => task.id === taskId)
@@ -3011,7 +3012,7 @@ async function executeAgentRound(
           ...createTaskErrorPatch(latestTask, '与 fal.ai 的连接已断开，之后会继续查询任务结果。', Date.now()),
           falRecoverable: true,
         })
-        scheduleFalRecovery(taskId)
+        if (startPolling) scheduleFalRecovery(taskId)
         return true
       }
 
@@ -3021,38 +3022,37 @@ async function executeAgentRound(
           ...createTaskErrorPatch(latestTask, '与自定义异步任务的连接已断开，之后会继续查询任务结果。', Date.now()),
           customRecoverable: true,
         })
-        scheduleCustomRecovery(taskId)
+        if (startPolling) scheduleCustomRecovery(taskId)
         return true
       }
 
       return false
     }
 
-    if (shouldStreamAssistantMessage) {
-      updateAgentConversation(conversationId, (current) => ({
-        ...current,
-        updatedAt: Date.now(),
-        rounds: current.rounds.map((item) =>
-          item.id === roundId ? { ...item, assistantMessageId } : item,
-        ),
-        messages: current.messages.some((message) => message.id === assistantMessageId)
-          ? current.messages.map((message) => message.id === assistantMessageId
-            ? resume
-              ? { ...message, outputTaskIds: [...new Set([...(message.outputTaskIds ?? []), ...round.outputTaskIds])] }
-              : { ...message, content: '', outputTaskIds: [] }
-            : message)
-          : [
-              ...current.messages,
-              {
-                id: assistantMessageId,
-                role: 'assistant',
-                content: '',
-                roundId,
-                createdAt: Date.now(),
-              },
-            ],
-      }))
-    }
+    // 同步接口也可能先交付工具调用；有助手消息才能在请求继续时展示它的图片卡片。
+    updateAgentConversation(conversationId, (current) => ({
+      ...current,
+      updatedAt: Date.now(),
+      rounds: current.rounds.map((item) =>
+        item.id === roundId ? { ...item, assistantMessageId } : item,
+      ),
+      messages: current.messages.some((message) => message.id === assistantMessageId)
+        ? current.messages.map((message) => message.id === assistantMessageId
+          ? resume
+            ? { ...message, outputTaskIds: [...new Set([...(message.outputTaskIds ?? []), ...round.outputTaskIds])] }
+            : { ...message, createdAt: startedAt, content: '', outputTaskIds: [] }
+          : message)
+        : [
+            ...current.messages,
+            {
+              id: assistantMessageId,
+              role: 'assistant',
+              content: '',
+              roundId,
+              createdAt: startedAt,
+            },
+          ],
+    }))
     const maxToolCalls = Number.isFinite(requestSettings.agentMaxToolRounds)
       ? Math.max(1, Math.trunc(requestSettings.agentMaxToolRounds))
       : DEFAULT_AGENT_MAX_TOOL_ROUNDS
@@ -3261,7 +3261,7 @@ async function executeAgentRound(
       }
     }
 
-    /** 创建批量图片卡片并提交工具请求；出队前跳过已删除卡片，保留其他图片的执行。 */
+    /** 创建批量图片卡片并逐项发布结果。全部结算后按原顺序返回工具输出，排除已删除的卡片。 */
     const executeBatchFunctionCall = async (functionCallItem: ResponsesOutputItem, useSelectedReference: boolean): Promise<string> => {
       const callId = functionCallItem.call_id ?? ''
       const args = functionCallItem.arguments ?? ''
@@ -3285,7 +3285,7 @@ async function executeAgentRound(
               n: 1,
             }
           : { ...imageParams, n: 1 }
-        await ensureStreamingAgentTask(batchToolCallId, item.prompt, references.imageIds, {
+        const taskId = await ensureStreamingAgentTask(batchToolCallId, item.prompt, references.imageIds, {
           createdAt: Date.now(),
           taskParams,
           maskTargetImageId: references.maskDataUrl ? round.maskTargetImageId : null,
@@ -3293,119 +3293,91 @@ async function executeAgentRound(
           ...(callId ? { agentBatchCallId: callId } : {}),
           agentBatchItemId: item.id,
         })
-        batchExecutionItems.push({ item, batchToolCallId, references, taskParams })
+        batchExecutionItems.push({ item, taskId, batchToolCallId, references, taskParams })
       }
 
-      // Fire all batch items concurrently after all cards are visible.
-      const batchPromises = batchExecutionItems.map(async ({ item, batchToolCallId, references, taskParams }) => {
-        if (references.missing.length) throw new Error(`参考图不可用：${references.missing.join('、')}，请重新选择原图。`)
-        let committed = false
-        const batchResult = requestSettings.agentApiConfigMode === 'hybrid'
-          ? {
-              batchItemId: item.id,
-              ...(await callHybridImageApiSingle({
-                taskId: taskIdByToolCallId.get(batchToolCallId)!,
+      // 各卡片独立结算，按模型提供的顺序汇总；较慢的请求不会延迟其他卡片的失败提示。
+      const batchResults = await Promise.all(batchExecutionItems.map(async ({ item, taskId, batchToolCallId, references, taskParams }) => {
+        /** 发布本项流式预览并暂存首张；取消或删除后的迟到事件直接丢弃。 */
+        const onPartialImage = ({ image, partialImageIndex }: { image: string; partialImageIndex?: number }) => {
+          if (controller.signal.aborted || !useStore.getState().tasks.some((task) => task.id === taskId)) return
+          useStore.getState().setTaskStreamPreview(taskId, image, partialImageIndex)
+          if (partialImageIndex === 0 || partialImageIndex == null) void persistTaskStreamPartialImage(taskId, image)
+        }
+        try {
+          if (references.missing.length) throw new Error(`参考图不可用：${references.missing.join('、')}，请重新选择原图。`)
+          let committed = false
+          const batchResult = requestSettings.agentApiConfigMode === 'hybrid'
+            ? await callHybridImageApiSingle({
+                taskId,
                 prompt: item.prompt,
                 referenceImageDataUrls: references.dataUrls,
                 maskDataUrl: references.maskDataUrl,
                 taskParams,
                 signal: controller.signal,
-                onPartialImage: async ({ image, partialImageIndex }) => {
+                onPartialImage,
+              })
+            : await callBatchImageSingle({
+                profile: imageProfile,
+                params: taskParams,
+                batchItemId: item.id,
+                prompt: item.prompt,
+                referenceImageDataUrls: references.dataUrls,
+                maskDataUrl: references.maskDataUrl,
+                referenceIds: references.referenceIds,
+                allowPromptRewrite: requestSettings.allowPromptRewrite,
+                signal: controller.signal,
+                isCancelled: () => !useStore.getState().tasks.some((task) => task.id === taskId),
+                onRequestState: (state, position) => {
                   if (controller.signal.aborted) return
-                  const taskId = taskIdByToolCallId.get(batchToolCallId)
-                  if (taskId) {
-                    useStore.getState().setTaskStreamPreview(taskId, image, partialImageIndex)
-                    if (partialImageIndex === 0 || partialImageIndex == null) void persistTaskStreamPartialImage(taskId, image)
-                  }
+                  updateTaskInStore(taskId, { generationProgress: state === 'finished' ? undefined : { state, requestIndex: 0, queuePosition: position }, ...(state === 'running' ? { startedAt: Date.now() } : {}) })
                 },
-              })),
-            }
-          : await callBatchImageSingle({
-              profile: imageProfile,
-              params: taskParams,
-              batchItemId: item.id,
-              prompt: item.prompt,
-              referenceImageDataUrls: references.dataUrls,
-              maskDataUrl: references.maskDataUrl,
-              referenceIds: references.referenceIds,
-              allowPromptRewrite: requestSettings.allowPromptRewrite,
-              signal: controller.signal,
-              isCancelled: () => !useStore.getState().tasks.some((task) => task.id === taskIdByToolCallId.get(batchToolCallId)),
-              onRequestState: (state, position) => {
-                if (controller.signal.aborted) return
-                const taskId = taskIdByToolCallId.get(batchToolCallId)
-                if (taskId) updateTaskInStore(taskId, { generationProgress: state === 'finished' ? undefined : { state, requestIndex: 0, queuePosition: position }, ...(state === 'running' ? { startedAt: Date.now() } : {}) })
-              },
-              onImageToolStarted: shouldStreamAssistantMessage
-                ? async () => {
-                    if (controller.signal.aborted) return
-                  }
-                : undefined,
-              onPartialImage: shouldStreamAssistantMessage
-                ? async ({ image, partialImageIndex }) => {
-                    if (controller.signal.aborted) return
-                    const taskId = taskIdByToolCallId.get(batchToolCallId)
-                    if (taskId) {
-                      useStore.getState().setTaskStreamPreview(taskId, image, partialImageIndex)
-                      if (partialImageIndex === 0 || partialImageIndex == null) {
-                        void persistTaskStreamPartialImage(taskId, image)
-                      }
+                onPartialImage: shouldStreamAssistantMessage ? onPartialImage : undefined,
+                onImageToolCompleted: shouldStreamAssistantMessage
+                  ? async (image) => {
+                      if (controller.signal.aborted) return
+                      committed = (await completeAgentImageTask({ ...image, toolCallId: batchToolCallId })).committed
                     }
-                  }
-                : undefined,
-              onImageToolCompleted: shouldStreamAssistantMessage
-                ? async (image) => {
-                    if (controller.signal.aborted) return
-                    committed = (await completeAgentImageTask({ ...image, toolCallId: batchToolCallId })).committed
-                  }
-                : undefined,
-            })
+                  : undefined,
+              })
 
-        if (controller.signal.aborted) throw createAgentAbortError()
-        // If not streaming and we have an image, complete the pre-created task.
-        if (batchResult.image && (requestSettings.agentApiConfigMode === 'hybrid' || !shouldStreamAssistantMessage)) {
-          committed = (await completeAgentImageTask({ ...batchResult.image, toolCallId: batchToolCallId }, batchResult.rawResponsePayload)).committed
+          if (controller.signal.aborted) throw createAgentAbortError()
+          // 兼容仅在最终响应返回成图的接口；流式回调已经保存的图片不再处理。
+          if (batchResult.image && !committed) {
+            committed = (await completeAgentImageTask({ ...batchResult.image, toolCallId: batchToolCallId }, batchResult.rawResponsePayload)).committed
+          }
+          if (!batchResult.image) {
+            const error = batchResult.error || '接口未返回图片数据'
+            failAgentImageTask(batchToolCallId, error, batchResult.rawResponsePayload)
+            return { taskId, id: item.id, status: 'error', error }
+          }
+          return committed ? { taskId, id: item.id, status: 'done' } : null
+        } catch (err) {
+          if (controller.signal.aborted) throw createAgentAbortError()
+          if (isAgentRecoveryPauseError(err) || pauseAgentImageTaskForRecovery(batchToolCallId, err, false)) {
+            return { taskId, id: item.id, status: 'recovering' }
+          }
+          const error = err instanceof Error ? err.message : String(err)
+          failAgentImageTask(batchToolCallId, error)
+          return { taskId, id: item.id, status: 'error', error }
         }
-
-        const latestTask = useStore.getState().tasks.find((task) => task.id === taskIdByToolCallId.get(batchToolCallId))
-        return { ...batchResult, committed: committed || Boolean(latestTask?.status === 'done' && latestTask.outputImages.length > 0) }
-      })
-
-      const batchResults = await Promise.allSettled(batchPromises)
+      }))
       if (controller.signal.aborted) throw createAgentAbortError()
 
-      // Build function_call_output
+      const batchTasks = new Map(useStore.getState().tasks.map((task) => [task.id, task]))
       const outputImages: Array<{ id: string; status: string; error?: string }> = []
       let pausedForRecovery = false
-      for (let i = 0; i < batchItems.length; i++) {
-        const settled = batchResults[i]
-        const batchItem = batchItems[i]
-        const taskId = taskIdByToolCallId.get(batchExecutionItems[i].batchToolCallId)
-        if (!taskId || !useStore.getState().tasks.some((task) => task.id === taskId)) continue
-        if (settled.status === 'fulfilled') {
-          const r = settled.value
-          if (r.image && !r.committed) continue
-          if (!r.image) {
-            failAgentImageTask(batchExecutionItems[i].batchToolCallId, r.error!, r.rawResponsePayload)
-          }
-          outputImages.push({
-            id: r.batchItemId,
-            status: r.image ? 'done' : 'error',
-            ...(r.error ? { error: r.error } : {}),
-          })
-        } else {
-          const error = settled.reason instanceof Error ? settled.reason.message : String(settled.reason)
-          if (isAgentRecoveryPauseError(settled.reason) || pauseAgentImageTaskForRecovery(batchExecutionItems[i].batchToolCallId, settled.reason)) {
-            pausedForRecovery = true
-            continue
-          }
-          failAgentImageTask(batchExecutionItems[i].batchToolCallId, error)
-          outputImages.push({
-            id: batchItem.id,
-            status: 'error',
-            error,
-          })
+      for (const result of batchResults) {
+        if (!result) continue
+        const task = batchTasks.get(result.taskId)
+        if (!task) continue
+        if (result.status === 'recovering') {
+          pausedForRecovery = true
+          if (task.falRecoverable) scheduleFalRecovery(task.id)
+          if (task.customRecoverable) scheduleCustomRecovery(task.id)
+          continue
         }
+        outputImages.push({ id: result.id, status: result.status, ...(result.error ? { error: result.error } : {}) })
       }
       if (pausedForRecovery) throw createAgentRecoveryPauseError()
 
@@ -3545,7 +3517,7 @@ async function executeAgentRound(
       if (responseText && accumulatedText === textBeforeResponse) {
         const textToAppend = accumulatedText ? `\n\n${responseText}` : responseText
         accumulatedText += textToAppend
-        if (shouldStreamAssistantMessage) appendAgentAssistantMessageContent(conversationId, assistantMessageId, textToAppend)
+        appendAgentAssistantMessageContent(conversationId, assistantMessageId, textToAppend)
       }
       const newTextInThisResponse = accumulatedText.slice(textBeforeResponse.length).trim()
       if (newTextInThisResponse) textSegments.push(newTextInThisResponse)
@@ -3848,7 +3820,7 @@ async function executeAgentRound(
   }
 }
 
-/** 执行任务并保存原图与逐图参数；清理本地注入的比例尾注，历史核对基准不随当前配置变化。 */
+/** 执行任务并保存原图与逐图参数，网络超时只覆盖等待结果；历史核对基准不随当前配置变化。 */
 async function executeTask(taskId: string, retryIndices?: number[]) {
   const { settings } = useStore.getState()
   const task = useStore.getState().tasks.find((t) => t.id === taskId)
@@ -3919,7 +3891,13 @@ async function executeTask(taskId: string, retryIndices?: number[]) {
       skipCodexCliSizePrompt: task.sourceMode === 'agent',
       isCancelled: () => taskExecutions.get(taskId) !== execution,
       signal: queueController.signal,
+      onImageItemCompleted: () => {
+        if (taskExecutions.get(taskId) === execution) clearOpenAIWatchdogTimer(taskId)
+      },
       onImageResult: (event) => {
+        if (taskExecutions.get(taskId) !== execution) return Promise.resolve()
+        // 单请求已获得最终结果；本地图片解码和写盘可能较慢，不再计入请求超时。
+        clearOpenAIWatchdogTimer(taskId)
         const receivedAt = Date.now()
         // 同任务并发结果按到达顺序串行落盘，防止互相覆盖已保存的槽位。
         const write = resultWrites.then(async () => {
@@ -4020,6 +3998,7 @@ async function executeTask(taskId: string, retryIndices?: number[]) {
       useStore.getState().setTaskStreamPreview(taskId)
       return
     }
+    clearOpenAIWatchdogTimer(taskId)
 
     if (incrementalResults) {
       await resultWrites
@@ -4087,7 +4066,6 @@ async function executeTask(taskId: string, retryIndices?: number[]) {
       return
     }
     const partialImageIdsToClean = latestBeforeUpdate.streamPartialImageIds || []
-    clearOpenAIWatchdogTimer(taskId)
     useStore.getState().setTaskStreamPreview(taskId)
     const retryPatch = retryIndices ? mergeRetriedTaskOutputs(task, retryIndices, {
       outputImages: outputIds, outputErrors: result.failedRequests, actualParamsByImage, revisedPromptByImage,

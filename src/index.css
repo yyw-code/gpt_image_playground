@@ -405,6 +405,30 @@ input[type="number"] {
   min-height: 3.5rem;
 }
 
+/* 桌面历史独立滚动；聊天、原输入栏和回到底部按钮共同使用右侧剩余宽度。 */
+[data-agent-history-open] {
+  --agent-history-width: clamp(14rem, 19vw, 18rem);
+}
+
+.agent-history-sidebar {
+  top: calc(3.5rem + var(--safe-area-top) + 1px);
+  width: var(--agent-history-width);
+}
+
+[data-agent-history-open] .agent-chat-column {
+  margin-left: var(--agent-history-width);
+}
+
+[data-agent-history-open] [data-input-bar],
+[data-agent-history-open] [data-agent-scroll-bottom] {
+  left: calc(50% + var(--agent-history-width) / 2);
+}
+
+[data-agent-history-open] [data-input-bar] {
+  min-width: min(56rem, calc(100% - var(--agent-history-width)));
+  max-width: min(80rem, calc(100% - var(--agent-history-width)));
+}
+
 @media (max-width: 640px) {
   input,
   textarea,

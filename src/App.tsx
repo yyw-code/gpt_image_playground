@@ -41,8 +41,10 @@ import { setTauriLogEnabled } from './lib/tauriLog'
 import { getTauriStorageLoadError } from './lib/tauriStorage'
 
 let defaultConfigImportStarted = false
+// 预留桌面原有的单行参数栏和操作按钮所需宽度。
+const DESKTOP_HISTORY_QUERY = '(min-width: 1280px)'
 
-/** 初始化工作台；设置使用独立页面，隐藏时保留工作台组件和输入上下文。 */
+/** 初始化工作台并协调大屏历史面板布局；切换设置页时保留输入上下文与面板开合。 */
 export default function App() {
   const appMode = useStore((s) => s.appMode)
   const showSettings = useStore((s) => s.showSettings)
@@ -52,6 +54,9 @@ export default function App() {
   const saveLocationMode = useStore((s) => s.settings.saveLocationMode)
   const autoCheckUpdate = useStore((s) => s.settings.autoCheckUpdate)
   const [startupImportDone, setStartupImportDone] = useState(false)
+  const [desktopLayout, setDesktopLayout] = useState(() => window.matchMedia(DESKTOP_HISTORY_QUERY).matches)
+  const [historyOpen, setHistoryOpen] = useState(true)
+  const desktopHistory = desktopLayout && appMode === 'agent'
   useDockerApiUrlMigrationNotice()
   useAppFonts()
   useGlobalClickSuppression()
@@ -60,6 +65,15 @@ export default function App() {
   useAutoUpdateCheck(!IS_SITE_MODE && autoCheckUpdate)
   // 运行中的链接导入要等启动时的预置配置写入完，否则会被启动流程覆盖
   useImportLinks(startupImportDone)
+
+  // 桌面历史面板独立记住开合，窄屏继续使用原有抽屉与历史弹窗。
+  useEffect(() => {
+    const viewport = window.matchMedia(DESKTOP_HISTORY_QUERY)
+    const syncLayout = () => setDesktopLayout(viewport.matches)
+    syncLayout()
+    viewport.addEventListener('change', syncLayout)
+    return () => viewport.removeEventListener('change', syncLayout)
+  }, [])
 
   useEffect(() => {
     if (!isTauri) return
@@ -201,10 +215,12 @@ export default function App() {
 
   return (
     <>
-      <div hidden={showSettings} inert={showSettings}>
-        <Header />
+      <div hidden={showSettings} inert={showSettings} data-agent-history-open={(desktopHistory && historyOpen) || undefined}>
+        <Header desktopHistory={desktopHistory ? { open: historyOpen, setOpen: setHistoryOpen } : undefined} />
         {appMode === 'agent' ? (
-          <AgentWorkspace />
+          <div className="agent-chat-column">
+            <AgentWorkspace desktopHistory={desktopHistory} />
+          </div>
         ) : (
           <main data-home-main data-drag-select-surface className="pb-48">
             <div className="safe-area-x max-w-7xl mx-auto">
