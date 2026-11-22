@@ -1,6 +1,6 @@
 import { DEFAULT_AGENT_MAX_TOOL_ROUNDS, DEFAULT_STREAM_PARTIAL_IMAGES, type ApiProfile, type AppSettings, type ResponsesApiResponse, type ResponsesOutputItem, type TaskParams } from '../types'
 import { buildApiUrl, readClientDevProxyConfig, shouldUseApiProxy } from './devProxy'
-import { appendStreamingFormatHint, createRequestTimeoutError, getApiErrorMessage, getResponsesImageResultBase64, maybeAppendImageToolDroppedHint, maybeAppendStreamingHint, MIME_MAP, normalizeBase64Image, pickActualParams, PROMPT_REWRITE_GUARD_PREFIX } from './imageApiShared'
+import { appendStreamingFormatHint, createRequestTimeoutError, ImageRequestOutcomeUnknownError, readImageTransport, getApiErrorMessage, getResponsesImageResultBase64, maybeAppendImageToolDroppedHint, maybeAppendStreamingHint, MIME_MAP, normalizeBase64Image, pickActualParams, PROMPT_REWRITE_GUARD_PREFIX } from './imageApiShared'
 import { getImageGenerationModel, getImageRequestParameters, usesImageAspectRatio } from './imageModels'
 import { apiFetch } from './platform'
 import { getSiteProfileError } from './siteProfiles'
@@ -9,6 +9,7 @@ import { isEventStreamResponse, readJsonServerSentEvents, throwIfAborted } from 
 import { appendImageAspectRatioPrompt, getImageAspectRatioInstruction, getRequestedImageAspectRatio } from './size'
 import { IS_SITE_MODE } from './siteMode'
 import { enqueueImageRequest } from './imageRequestQueue'
+import { SiteUserConcurrencyError } from './siteUserConcurrency'
 
 export interface AgentApiResultImage {
   toolCallId?: string
@@ -463,7 +464,7 @@ function getStreamResponsePayload(event: Record<string, unknown>): ResponsesApiR
   return null
 }
 
-/** 按 SSE 接收图片、文本并触发对应回调；单图可借用批次项 ID 发布预览，断流时仅交付完整输出。 */
+/** 按 SSE 接收图片、文本并触发对应回调；单图可用批次项 ID 发布预览，仅在首个事件为用户槽拒绝时允许重新排队。 */
 async function parseAgentStreamResponse(
   response: Response,
   mime: string,
@@ -472,6 +473,7 @@ async function parseAgentStreamResponse(
   callbacks: Pick<Parameters<typeof callAgentResponsesImmediate>[0],
     'onTextDelta' | 'onOutputItems' | 'onImageToolStarted' | 'onImagePartialImage' | 'onImageToolCompleted' | 'onImageToolFailed'>,
   fallbackImageToolCallId?: string,
+  userSlotSignal?: AbortSignal,
 ): Promise<AgentApiResult> {
   let completedPayload: ResponsesApiResponse | null = null
   let responseId: string | undefined
@@ -609,6 +611,8 @@ async function parseAgentStreamResponse(
     }
   }, {
     signals: [signal, callerSignal],
+    userSlotSignal,
+    callerSignal,
     // 只有 Responses 整体终态能结束读取；单个工具或输出项完成后仍可能继续到图。
     isTerminalEvent: (event) => event.type === 'response.completed' || (isRecordValue(event.response) && event.response.status === 'completed'),
     formatErrorMessage: appendStreamingFormatHint,
@@ -628,6 +632,10 @@ async function parseAgentStreamResponse(
     },
   }).catch((err: unknown) => {
     if (streamError) return
+    // 文本等工具项结束，并不能确认同一请求里的图片是否已经生成。
+    if (err instanceof ImageRequestOutcomeUnknownError && ![...finishedItems].some((item) =>
+      item.type === 'image_generation_call' && Boolean(getResponsesImageResultBase64(item.result)),
+    )) throw err
     if (!finishedItems.size || callerSignal?.aborted) throw err
     streamError = err instanceof Error ? err.message : String(err)
   })
@@ -636,6 +644,7 @@ async function parseAgentStreamResponse(
   if (!streamError) throwIfAborted(signal)
   // 部分兼容接口只发送逐项 done；开始快照和未完成的工具不能作为完整响应。
   if (!completedPayload && (!outputItems.length || outputItems.some((item) => !finishedItems.has(item)))) {
+    if (userSlotSignal && !streamError) throw new ImageRequestOutcomeUnknownError('Agent 流式接口未返回最终响应数据')
     streamError ??= 'Agent 流式接口未返回最终响应数据'
   }
   const payload: ResponsesApiResponse = completedPayload ?? { id: responseId, output: [...finishedItems] }
@@ -796,18 +805,23 @@ export interface BatchImageCallResult {
   batchItemId: string
   image: AgentApiResultImage | null
   error: string | null
+  /** 请求已发出且传输中断，需用户核对后才能补图。 */
+  resultUnknown?: boolean
   rawResponsePayload?: string
 }
 
 /**
- * 使用 Responses API 生成一张批量图片；站点出队前检查任务是否已取消，避免发送已删除卡片的请求。
+ * 使用 Responses API 生成一张批量图片；本站执行前确认任务状态，用户槽未受理时交回批次队列。
  */
 export async function callBatchImageSingle(opts: Parameters<typeof callBatchImageSingleImmediate>[0]): Promise<BatchImageCallResult> {
   if (!IS_SITE_MODE || opts.profile.provider !== 'openai') return callBatchImageSingleImmediate(opts)
-  return enqueueImageRequest(() => callBatchImageSingleImmediate(opts), { signal: opts.signal, isCancelled: opts.isCancelled, onState: opts.onRequestState })
+  return enqueueImageRequest(() => callBatchImageSingleImmediate(opts), {
+    agentBatch: true, beforeStart: opts.beforeStart, signal: opts.signal,
+    isCancelled: opts.isCancelled, onState: opts.onRequestState,
+  })
 }
 
-/** 获得槽位后发送单图请求并交付完整图片；局部编辑将遮罩绑定到首张参考图。 */
+/** 获得槽位后发送单图请求并交付完整图片；明确的本站用户槽拒绝向队列抛出，其他失败保留在单图结果中。 */
 async function callBatchImageSingleImmediate(opts: {
   profile: ApiProfile
   params: TaskParams
@@ -819,6 +833,8 @@ async function callBatchImageSingleImmediate(opts: {
   allowPromptRewrite?: boolean
   signal?: AbortSignal
   isCancelled?: () => boolean
+  /** 每次真正发送前持久化该图片的运行状态，失败时终止本次提交。 */
+  beforeStart?: () => Promise<void>
   onRequestState?: (state: 'queued' | 'running' | 'finished', position: number) => void
   onImageToolStarted?: () => void | Promise<void>
   onPartialImage?: (event: { image: string; partialImageIndex?: number }) => void | Promise<void>
@@ -832,6 +848,7 @@ async function callBatchImageSingleImmediate(opts: {
   const proxyConfig = readClientDevProxyConfig()
   const useApiProxy = shouldUseApiProxy(profile.apiProxy, proxyConfig)
   const controller = new AbortController()
+  const userSlotSignal = IS_SITE_MODE && profile.provider === 'openai' ? controller.signal : undefined
   const timeoutId = setTimeout(() => controller.abort(createRequestTimeoutError(profile.timeout)), profile.timeout * 1000)
   const abortFromCaller = () => controller.abort()
   if (signal?.aborted) controller.abort()
@@ -876,16 +893,16 @@ async function callBatchImageSingleImmediate(opts: {
       body.stream = true
     }
 
-    const response = await apiFetch(buildApiUrl(profile.baseUrl, 'responses', proxyConfig, useApiProxy), {
+    const response = await readImageTransport(apiFetch(buildApiUrl(profile.baseUrl, 'responses', proxyConfig, useApiProxy), {
       method: 'POST',
       headers: createHeaders(profile),
       cache: 'no-store',
       body: JSON.stringify(body),
       signal: controller.signal,
-    })
+    }), userSlotSignal, signal)
 
     if (!response.ok) {
-      const errorMsg = await getApiErrorMessage(response)
+      const errorMsg = await getApiErrorMessage(response, userSlotSignal)
       return { batchItemId, image: null, error: maybeAppendStreamingHint(maybeAppendImageToolDroppedHint(errorMsg), response.status, profile.streamImages) }
     }
 
@@ -898,7 +915,7 @@ async function callBatchImageSingleImmediate(opts: {
           await onImageToolCompleted?.(image)
           completedImage = image
         },
-      }, batchItemId)
+      }, batchItemId, userSlotSignal)
       const image = completedImage ?? result.images[0] ?? null
       if (image && !completedImage) await onImageToolCompleted?.(image)
       return {
@@ -909,7 +926,7 @@ async function callBatchImageSingleImmediate(opts: {
       }
     }
 
-    const payload = normalizeResponsePayload(await response.json())
+    const payload = normalizeResponsePayload(JSON.parse(await readImageTransport(response.text(), userSlotSignal, signal)))
     if (!payload) throw new Error('图像接口返回格式无效')
     const result = buildAgentResult(payload, mime)
     const image = result.images[0] ?? null
@@ -927,8 +944,10 @@ async function callBatchImageSingleImmediate(opts: {
     // 单图结果已收到且已交给调用方后，后续流错误不会使该图失效。
     if (completedImage) return { batchItemId, image: completedImage, error: null }
     if (controller.signal.aborted) {
-      return { batchItemId, image: null, error: createRequestTimeoutError(profile.timeout).message }
+      return { batchItemId, image: null, error: createRequestTimeoutError(profile.timeout).message, ...(userSlotSignal ? { resultUnknown: true } : {}) }
     }
+    if (err instanceof SiteUserConcurrencyError) throw err
+    if (err instanceof ImageRequestOutcomeUnknownError) return { batchItemId, image: null, error: err.message, resultUnknown: true }
     return { batchItemId, image: null, error: err instanceof Error ? err.message : String(err) }
   } finally {
     clearTimeout(timeoutId)

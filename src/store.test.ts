@@ -53,6 +53,15 @@ vi.mock('./lib/db', async () => {
       return true
     },
     getAllTasks: vi.fn(async () => [...tasks.values()]),
+    /** 模拟只读按编号获取，并包含所观察轮次在别页新产生的图片任务。 */
+    readObservedGenerations: vi.fn(async (rounds: ReadonlyMap<string, ReadonlySet<string>>, taskIds: ReadonlySet<string>) => {
+      const selected = new Map([...agentConversations].filter(([id]) => rounds.has(id)))
+      const ids = new Set(taskIds)
+      for (const conversation of selected.values()) for (const round of conversation.rounds) {
+        if (rounds.get(conversation.id)?.has(round.id)) for (const taskId of round.outputTaskIds) ids.add(taskId)
+      }
+      return { conversations: selected, tasks: new Map([...tasks].filter(([id]) => ids.has(id))) }
+    }),
     putTask: vi.fn(async (task: TaskRecord) => {
       tasks.set(task.id, task)
       return task.id
@@ -188,6 +197,9 @@ import { getFalQueuedImageResult } from './lib/falAiImageApi'
 import { removeKeyedBackgroundFromDataUrl } from './lib/transparentImage'
 import { clearData, clearFailedTasks, deleteFavoriteCollection, editOutputs, exportData, getErrorToastMessage, getPersistedState, getTaskApiProfile, importData, initStore, openImageRegeneration, submitImageRegeneration, regenerateAgentAssistantMessage, removeMultipleTasks, removeTask, restoreExplicitPresetConfig, retryTask, reuseConfig, stopAgentResponse, stopBatchPrompts, submitAgentMessage, submitTask, taskMatchesFilterStatus, taskMatchesSearchQuery, useStore } from './store'
 import { createGalleryGroup, deleteGalleryGroup, moveTasksToGalleryGroup, renameGalleryGroup } from './store'
+import { refreshObservedGenerations } from './store'
+import { hasObservedGenerations } from './lib/observedGenerations'
+import { applyAgentConversationChanges, readObservedGenerations } from './lib/db'
 
 const commitTaskDeletionImplementation = vi.mocked(commitTaskDeletion).getMockImplementation()!
 const deleteDbImageImplementation = vi.mocked(deleteDbImage).getMockImplementation()!
@@ -1255,6 +1267,57 @@ describe('site Images batch task results', () => {
     vi.restoreAllMocks()
     vi.unstubAllEnvs()
     vi.resetModules()
+  })
+
+  it.each(['原生', '混合'])('刷新时按落盘记录区分 Agent 批次的未发送、结果待确认、已拒收回队和明确失败（%s）', async (mode) => {
+    const { markInterruptedOpenAIRunningTasks } = await import('./lib/taskState')
+    const { getTaskOutputSlotLabel, getTaskOutputSlots } = await import('./lib/taskOutputRetry')
+    const { ImageRequestOutcomeUnknownError } = await import('./lib/imageApiShared')
+    const agentProfile = { ...profile, apiMode: 'responses' as const, model: DEFAULT_RESPONSES_MODEL }
+    const image = { ...profile, id: 'batch-images' }
+    store.useStore.setState({
+      appMode: 'agent', settings: normalizeSettings({ profiles: [agentProfile], agentProfiles: [agentProfile, image],
+        agentApiConfigMode: mode === '原生' ? 'native' : 'hybrid', agentTextProfileId: agentProfile.id,
+        agentImageProfileId: mode === '原生' ? agentProfile.id : image.id }),
+      agentConversations: [agentConversation({ id: 'batch-restore', rounds: [], messages: [] })], activeAgentConversationId: 'batch-restore',
+    })
+    const waiting = deferred<void>()
+    const ids = ['queued', 'sent', 'requeued', 'failed', 'disconnected']
+    vi.mocked(callAgentResponsesApi).mockResolvedValueOnce({ text: '', images: [], outputItems: [{
+      type: 'function_call', name: 'generate_image_batch', call_id: 'restore', arguments: JSON.stringify({ images: ids.map((id) => ({ id, prompt: id })) }),
+    }] })
+    /** 两种协议模拟相同排队/发送边界，数据库快照由正常 store 回调产生。 */
+    const runItem = async (id: string, beforeStart?: () => Promise<void>, onState?: (state: 'running' | 'queued', position: number) => void) => {
+      if (id !== 'queued') {
+        await beforeStart?.()
+        onState?.('running', 0)
+      }
+      if (id === 'requeued') onState?.('queued', 1)
+      if (id === 'disconnected') return { batchItemId: id, image: null, error: '连接中断', resultUnknown: true }
+      if (id !== 'failed') await waiting.promise
+      return { batchItemId: id, image: null, error: 'HTTP 429' }
+    }
+    vi.mocked(callBatchImageSingle).mockImplementation((opts) => runItem(opts.batchItemId, opts.beforeStart, opts.onRequestState))
+    vi.mocked(callImageApi).mockImplementation(async (opts) => {
+      const result = await runItem(opts.prompt, opts.beforeStart, (state, position) => opts.onRequestState?.({ requestIndex: 0, state, position }))
+      throw result.resultUnknown ? new ImageRequestOutcomeUnknownError(result.error) : new Error(result.error)
+    })
+    try {
+      await store.submitAgentMessage()
+      await vi.waitFor(async () => {
+        const stored = (await getAllTasks()).filter((item) => item.agentBatchCallId === 'restore')
+        const restored = markInterruptedOpenAIRunningTasks(stored, Date.now()).tasks
+        expect(Object.fromEntries(restored.map((item) => [item.agentBatchItemId, getTaskOutputSlotLabel(item, getTaskOutputSlots(item)[0])])))
+          .toEqual({ queued: '未发送', sent: '结果待确认', requeued: '未发送', failed: '生成失败', disconnected: '结果待确认' })
+        expect(stored.find((item) => item.agentBatchItemId === 'disconnected')).toMatchObject({
+          status: 'error', error: expect.stringContaining('结果待确认'), imageRequests: [expect.objectContaining({ state: 'unknown' })],
+        })
+      })
+    } finally {
+      store.stopAgentResponse()
+      waiting.resolve()
+      vi.mocked(callBatchImageSingle).mockReset().mockImplementation(callBatchImageSingleImplementation)
+    }
   })
 
   it.each([3, 2, 0])('keeps one task while pending and records %i successful outputs after completion', async (count) => {
@@ -2336,6 +2399,85 @@ describe('fal task recovery', () => {
     await vi.waitFor(() => expect(useStore.getState().tasks[0]?.falRecoverable).toBe(false))
     expect(useStore.getState().tasks[0]).toMatchObject({ status: 'error', error: expect.stringContaining('解码'), outputImages: [] })
     expect(await getAllImageIds()).toEqual([])
+  })
+
+  it.each([true, false])('打开工作台按页面锁恢复正在生成的 Agent 轮次和图片，存活=%s', async (alive) => {
+    const owner = 'gpt-image-playground:gallery-owner:other-tab'
+    const storedTask = task({ id: 'owned-task', sourceMode: 'agent', status: 'running', galleryOwnerId: owner, agentConversationId: 'other', agentRoundId: 'r' })
+    const history = agentConversation({ id: 'other', rounds: [{
+      id: 'r', index: 1, userMessageId: 'u', prompt: '原提示', inputImageIds: [], outputTaskIds: [storedTask.id],
+      status: 'running', error: null, createdAt: 1, finishedAt: null, generationOwnerId: owner,
+    }], messages: [{ id: 'u', role: 'user', content: '原提示', roundId: 'r', createdAt: 1 }] })
+    await putDbTask(storedTask)
+    await putAgentConversation(history)
+    vi.stubGlobal('window', { navigator: { locks: { query: async () => ({ held: alive ? [{ name: owner }] : [] }) } } })
+    try {
+      await initStore()
+      const current = useStore.getState().agentConversations.find((item) => item.id === history.id)!
+      expect(current.rounds[0].status).toBe(alive ? 'running' : 'error')
+      expect(current.messages).toMatchObject(history.messages)
+      expect(useStore.getState().tasks[0].status).toBe(alive ? 'running' : 'error')
+      if (alive) {
+        stopAgentResponse(history.id)
+        expect(useStore.getState().agentConversations.find((item) => item.id === history.id)?.rounds[0].status).toBe('running')
+        expect(await getAllAgentConversations()).toEqual([history])
+        expect(await getAllTasks()).toEqual([storedTask])
+        const unchanged = useStore.getState()
+        await refreshObservedGenerations()
+        expect(useStore.getState()).toBe(unchanged)
+        const newImage = task({ id: 'new-image', outputImages: ['saved'], status: 'done' })
+        const unrelated = task({ id: 'outside-observed', status: 'done' })
+        await putAgentConversation({
+          ...history, rounds: [{ ...history.rounds[0], status: 'done', outputTaskIds: [storedTask.id, newImage.id] }],
+          messages: [...history.messages, { id: 'answer', role: 'assistant', content: '已保存的回复', roundId: 'r', createdAt: 3 }],
+        })
+        await putDbTask({ ...storedTask, status: 'done' })
+        await putDbTask(newImage)
+        await putDbTask(unrelated)
+        useStore.setState({ prompt: '观察页正在编辑的草稿' })
+        vi.mocked(putDbTask).mockClear()
+        vi.mocked(applyAgentConversationChanges).mockClear()
+        expect(hasObservedGenerations(useStore.getState())).toBe(true)
+        await refreshObservedGenerations()
+        const messages = useStore.getState().agentConversations[0].messages
+        expect(messages[messages.length - 1].content).toBe('已保存的回复')
+        expect(useStore.getState().tasks.map((item) => item.id)).toEqual([newImage.id, storedTask.id])
+        expect(useStore.getState().prompt).toBe('观察页正在编辑的草稿')
+        expect(hasObservedGenerations(useStore.getState())).toBe(false)
+        expect(putDbTask).not.toHaveBeenCalled()
+        expect(applyAgentConversationChanges).not.toHaveBeenCalled()
+        vi.mocked(readObservedGenerations).mockClear()
+        await refreshObservedGenerations()
+        expect(readObservedGenerations).not.toHaveBeenCalled()
+      }
+      expect(callAgentResponsesApi).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('启动读取 running 后原页完成并释放锁时保留最新图片、消息及轮次状态', async () => {
+    const owner = 'gpt-image-playground:gallery-owner:finishing'
+    const running = task({ id: 'finishing', status: 'running', galleryOwnerId: owner, sourceMode: 'agent' })
+    const history = agentConversation({ rounds: [{
+      id: 'r', index: 1, userMessageId: 'u', prompt: '即将完成', inputImageIds: [], outputTaskIds: [running.id],
+      status: 'running', generationOwnerId: owner, error: null, createdAt: 1, finishedAt: null,
+    }], messages: [{ id: 'u', roundId: 'r', role: 'user', content: '问题', createdAt: 1 }] })
+    await putDbTask(running)
+    await putAgentConversation(history)
+    vi.stubGlobal('window', { navigator: { locks: { query: async () => {
+      await putDbTask({ ...running, status: 'done', outputImages: ['saved-id'] })
+      await putAgentConversation({ ...history, rounds: [{ ...history.rounds[0], status: 'done' }],
+        messages: [...history.messages, { id: 'a', roundId: 'r', role: 'assistant', content: '最终回复', createdAt: 2 }] })
+      return { held: [] }
+    } } } })
+    try {
+      await initStore()
+      expect((await getAllTasks())[0]).toMatchObject({ status: 'done', outputImages: ['saved-id'] })
+      expect(useStore.getState().tasks[0]).toMatchObject({ status: 'done', outputImages: ['saved-id'] })
+      expect(useStore.getState().agentConversations[0].rounds[0].status).toBe('done')
+      expect(useStore.getState().agentConversations[0].messages[1].content).toBe('最终回复')
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('applies transparent post-processing when a fal task recovers', async () => {
@@ -5813,7 +5955,9 @@ describe('agent built-in image tool failure', () => {
       .mockImplementationOnce(() => liveRequest.promise)
 
     await submitAgentMessage()
-    await vi.waitFor(() => expect(useStore.getState().tasks.filter((item) => item.agentBatchCallId === 'hybrid-batch-call')).toHaveLength(2))
+    await vi.waitFor(() => expect(callImageApi).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(callImageApi).mock.calls.every(([request]) => request.agentBatch === true)).toBe(true)
+    expect(useStore.getState().tasks.filter((item) => item.agentBatchCallId === 'hybrid-batch-call')).toHaveLength(2)
     const deletedTask = useStore.getState().tasks.find((item) => item.prompt === 'deleted prompt')
     expect(deletedTask).toBeDefined()
     expect(deletedTask).toMatchObject({ agentBatchCallId: 'hybrid-batch-call' })
@@ -7155,6 +7299,22 @@ describe('agent assistant regeneration', () => {
     await vi.waitFor(() => {
       expect(useStore.getState().agentConversations.flatMap((conversation) => conversation.rounds).every((round) => round.status !== 'running')).toBe(true)
     })
+  })
+
+  it('助手轮次含已发送但结果未知的图片时，确认前不会再次发送', async () => {
+    const previousTasks = useStore.getState().tasks
+    useStore.setState({ tasks: [task({ id: 'uncertain', sourceMode: 'agent', agentRoundId: 'round-a', agentConversationId: 'conversation-a',
+      outputImages: [], status: 'error', imageRequests: [{ state: 'unknown', queuedAt: 1, startedAt: 2 }] })] })
+    try {
+      await regenerateAgentAssistantMessage('conversation-a', 'round-a')
+      expect(callAgentResponsesApi).not.toHaveBeenCalled()
+      const confirm = vi.mocked(useStore.getState().setConfirmDialog).mock.calls[0][0]
+      expect(confirm?.title).toBe('确认重新生成本轮？')
+      await confirm?.action?.()
+      await vi.waitFor(() => expect(callAgentResponsesApi).toHaveBeenCalledOnce())
+    } finally {
+      useStore.setState({ tasks: previousTasks })
+    }
   })
 
   it('creates a sibling round from the assistant message regardless of retry setting', async () => {

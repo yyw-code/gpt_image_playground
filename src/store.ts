@@ -43,6 +43,7 @@ import {
   commitTaskDeletion,
   clearTasks as dbClearTasks,
   getAllAgentConversations,
+  readObservedGenerations,
   applyAgentConversationChanges,
   mergeAgentConversationBackups,
   clearAgentConversations as dbClearAgentConversations,
@@ -61,7 +62,7 @@ import { callAgentConversationTitleApi, callAgentResponsesApi, callBatchImageSin
 import { buildAgentApiInput, buildAgentContinuationInput } from './lib/agentInputBuilder'
 import { collectAgentRoundOutputImageSlots, extractAgentReferenceIds, getAgentCurrentReferenceId, getAgentGeneratedImageReferenceId, replaceAgentPromptImageReferencesForApi } from './lib/agentImageReferences'
 import { showBrowserNotification } from './lib/browserNotification'
-import { IMAGE_FETCH_CORS_HINT } from './lib/imageApiShared'
+import { IMAGE_FETCH_CORS_HINT, ImageRequestOutcomeUnknownError } from './lib/imageApiShared'
 import { getImageOutputIssues, getImageParameterMode, usesImageAspectRatio } from './lib/imageModels'
 import { getFalErrorMessage, getFalQueuedImageResult } from './lib/falAiImageApi'
 import { getCustomQueuedImageResult } from './lib/openaiCompatibleImageApi'
@@ -71,7 +72,7 @@ import { getImageSubmissionError, getChangedParams, normalizeParamsForSettings }
 import { getGrokImageInputError } from './lib/grokImage'
 import { runWithConcurrency, splitBatchPrompts } from './lib/batchPrompts'
 import { addTaskReferencedImageIds, createImageReferenceCheck } from './lib/storedImageReferences'
-import { getTaskOutputSlots, mergeRetriedTaskOutputs } from './lib/taskOutputRetry'
+import { getTaskOutputSlots, isTaskOutputResultUnknown, mergeRetriedTaskOutputs } from './lib/taskOutputRetry'
 import { buildImageRegenerationJob } from './lib/imageRegeneration'
 import { createTransparentOutputMeta, getTransparentRequestParams, removeKeyedBackgroundFromDataUrl } from './lib/transparentImage'
 import { blobToDataUrl, fileToDataUrl } from './lib/dataUrl'
@@ -94,7 +95,8 @@ import { pickSaveDir, saveFile, saveFileToDir, type SaveOptions } from './lib/sa
 import { endDataProgress, setDataProgressCancelable, startDataProgress, updateDataProgress } from './lib/dataProgress'
 import { throwIfAborted } from './lib/serverSentEvents'
 import { flushTauriStorage, tauriStorage } from './lib/tauriStorage'
-import { getGalleryTaskOwner, getLiveGalleryTaskIds } from './lib/galleryTaskOwner'
+import { getObservedGenerationIds, replaceGenerationSnapshots } from './lib/observedGenerations'
+import { getGalleryTaskOwner, getLiveGalleryTaskIds, getLiveGenerationOwners, isCurrentGenerationOwner } from './lib/galleryTaskOwner'
 import { mergeGalleryGroups, moveGalleryGroupTasks, UNGROUPED_GALLERY_ID } from './lib/galleryGroups'
 
 const FAL_RECOVERY_POLL_MS = 10_000
@@ -1144,6 +1146,41 @@ useStore.subscribe((state, previous) => {
 
 // ===== Actions =====
 
+/** 用共享数据库中正在观察的记录刷新本页；不发送生成请求、不写回外页快照，也不替换输入草稿。 */
+export async function refreshObservedGenerations() {
+  const before = useStore.getState()
+  if (isTauri || !agentConversationPersistenceReady || lastStoredAgentConversations !== before.agentConversations) return
+  const { rounds, taskIds } = getObservedGenerationIds(before.tasks, before.agentConversations)
+  if (!rounds.size && !taskIds.size) return
+  // 先查锁再读盘：原页收尾释放锁后，优先采用它已提交的最终结果。
+  const owners = await getLiveGenerationOwners()
+  const stored = await readObservedGenerations(rounds, taskIds)
+  const current = useStore.getState()
+  if (current.agentConversations !== before.agentConversations || current.tasks !== before.tasks) return
+
+  const conversations = before.agentConversations.flatMap((conversation) => {
+    if (!rounds.has(conversation.id)) return [conversation]
+    const latest = stored.conversations.get(conversation.id)
+    if (!latest) return []
+    const normalized = normalizeAgentConversations([latest], owners)[0]
+    return JSON.stringify(conversation) === JSON.stringify(normalized) ? [conversation] : [normalized]
+  })
+  const updates = [...stored.tasks.values()]
+  const liveTaskIds = await getLiveGalleryTaskIds(updates, owners)
+  const restored = markInterruptedOpenAIRunningTasks(updates, Date.now(), liveTaskIds).tasks
+  if (useStore.getState().agentConversations !== before.agentConversations || useStore.getState().tasks !== before.tasks) return
+  const previousTasks = new Map(before.tasks.map((task) => [task.id, task]))
+  const byId = new Map(restored.map((task) => {
+    const previous = previousTasks.get(task.id)
+    return [task.id, previous && JSON.stringify(previous) === JSON.stringify(task) ? previous : task]
+  }))
+  const tasks = replaceGenerationSnapshots(before.tasks, taskIds, byId)
+  if (conversations.length === before.agentConversations.length && conversations.every((row, i) => row === before.agentConversations[i])
+    && tasks.length === before.tasks.length && tasks.every((row, i) => row === before.tasks[i])) return
+  lastStoredAgentConversations = conversations
+  useStore.setState({ agentConversations: conversations, tasks })
+}
+
 /** 保存整理信息；浏览器写入失败时恢复内存归属并向界面报错，不触碰任务或原图。 */
 function saveGalleryGroups(galleryGroups: GalleryGroup[]) {
   const previous = useStore.getState().galleryGroups
@@ -1612,8 +1649,19 @@ export async function initStore() {
     console.warn('无法列出本地图片，跳过本次启动图片维护')
     return []
   })
-  const storedTasks = await getAllTasks()
-  const storedAgentConversations = normalizeAgentConversations(await getAllAgentConversations())
+  let storedTasks = await getAllTasks()
+  let storedConversations = await getAllAgentConversations()
+  const liveOwners = await getLiveGenerationOwners()
+  // 枚举后到查询锁前原页可能刚完成并关闭；按编号重新读取失主记录，不能用旧 running 覆盖最终图片与回复。
+  const { taskIds: staleTasks, rounds: staleRounds } = getObservedGenerationIds(storedTasks, storedConversations, liveOwners)
+  if (!isTauri && (staleTasks.size || staleRounds.size)) {
+    const latest = await readObservedGenerations(staleRounds, staleTasks)
+    storedTasks = replaceGenerationSnapshots(storedTasks, staleTasks, latest.tasks)
+    storedConversations = replaceGenerationSnapshots(storedConversations, new Set(staleRounds.keys()), latest.conversations)
+    // 若该记录已被新页面重试，以新所有者当前是否仍持锁作为恢复依据。
+    for (const name of await getLiveGenerationOwners()) liveOwners.add(name)
+  }
+  const storedAgentConversations = normalizeAgentConversations(storedConversations, liveOwners)
   storedAgentConversations.sort((a, b) => a.createdAt - b.createdAt)
   const loadedAgentConversations = restoreAgentConversationChanges(storedAgentConversations, initialConversations, useStore.getState().agentConversations)
   lastStoredAgentConversations = storedAgentConversations
@@ -1644,7 +1692,7 @@ export async function initStore() {
   if (shouldRewritePersistedLocalState) {
     useStore.setState({})
   }
-  const liveTaskIds = await getLiveGalleryTaskIds(storedTasks)
+  const liveTaskIds = await getLiveGalleryTaskIds(storedTasks, liveOwners)
   const { tasks: markedTasks, interruptedTasks } = markInterruptedOpenAIRunningTasks(storedTasks, Date.now(), liveTaskIds)
   const interruptedTaskIds = new Set(interruptedTasks.map((task) => task.id))
   const favoriteState = useStore.getState()
@@ -1663,6 +1711,7 @@ export async function initStore() {
   showSupportPromptForExistingLocalData(tasks)
   // 客户端关闭确认用同样的判断跳过这些任务，它们重启后会继续查询结果
   for (const task of tasks) {
+    if (liveTaskIds.has(task.id)) continue
     if (isFalRecoverableTask(task)) scheduleFalRecovery(task.id, 0)
     if (isCustomRecoverableTask(task)) scheduleCustomRecovery(task.id, 0)
   }
@@ -2243,6 +2292,7 @@ async function generateAgentConversationTitle(
   }
 }
 
+/** 停止本页执行的 Agent 轮次；观察页提示用户到生成所在页面操作。 */
 export function stopAgentResponse(conversationId = useStore.getState().activeAgentConversationId) {
   if (!conversationId) return
   const conversation = useStore.getState().agentConversations.find((item) => item.id === conversationId)
@@ -2250,6 +2300,10 @@ export function stopAgentResponse(conversationId = useStore.getState().activeAge
   const activeRunningRound = [...getActiveAgentRounds(conversation)].reverse().find((round) => round.status === 'running')
   const runningRound = activeRunningRound ?? conversation.rounds.find((round) => round.status === 'running')
   if (!runningRound) return
+  if (runningRound.generationOwnerId && !isCurrentGenerationOwner(runningRound.generationOwnerId)) {
+    useStore.getState().showToast('此轮正在其他页面生成，请在原页面停止', 'info')
+    return
+  }
 
   const controller = agentRoundControllers.get(getAgentRoundControllerKey(conversationId, runningRound.id))
   if (controller) {
@@ -2448,6 +2502,7 @@ function appendAgentRecoveredToolOutputs(conversationId: string, roundId: string
   }))
 }
 
+/** 在恢复异步图片后接续原轮次；由接续页面取得锁后再标为运行中。 */
 async function continueRecoveredAgentRound(taskId: string) {
   const state = useStore.getState()
   const task = state.tasks.find((item) => item.id === taskId)
@@ -2458,6 +2513,8 @@ async function continueRecoveredAgentRound(taskId: string) {
 
   agentRecoveryContinuations.add(key)
   try {
+    const owner = getGalleryTaskOwner()
+    const generationOwnerId = owner ? await owner : undefined
     const latestState = useStore.getState()
     const conversation = latestState.agentConversations.find((item) => item.id === task.agentConversationId)
     const round = conversation?.rounds.find((item) => item.id === task.agentRoundId)
@@ -2515,7 +2572,7 @@ async function continueRecoveredAgentRound(taskId: string) {
       updatedAt: Date.now(),
       rounds: current.rounds.map((currentRound) =>
         currentRound.id === round.id
-          ? { ...currentRound, status: 'running', error: null, finishedAt: null }
+          ? { ...currentRound, generationOwnerId, status: 'running', error: null, finishedAt: null }
           : currentRound,
       ),
     }))
@@ -2587,7 +2644,10 @@ export async function submitAgentMessage() {
   let maskTargetImageId: string | null = null
 
   preparingAgentConversations.add(conversation.id)
+  let generationOwnerId: string | undefined
   try {
+    const owner = getGalleryTaskOwner()
+    if (owner) generationOwnerId = await owner
     if (maskDraft) {
       orderedInputImages = orderInputImagesForMask(inputImages, maskDraft.targetImageId)
       await validateMaskMatchesImage(maskDraft.maskDataUrl, orderedInputImages[0].dataUrl)
@@ -2639,6 +2699,7 @@ export async function submitAgentMessage() {
   const normalizedParams = normalizeParamsForSettings(imageParams, imageRequestSettings, { hasInputImages: inputImageIds.length > 0 })
   const round: AgentRound = {
     id: roundId,
+    generationOwnerId,
     index: shouldAppendToEditingRound && editingRound ? editingRound.index : parentPath.length + 1,
     parentRoundId,
     ...(editingRoundHasErrorAssistantMessage && editingRoundAssistantMessage ? { assistantMessageId: editingRoundAssistantMessage.id } : {}),
@@ -2704,8 +2765,10 @@ export async function submitAgentMessage() {
   void executeAgentRound(conversation.id, roundId, normalizedParams, requestSettings, activeProfile, imageProfile)
 }
 
-/** 重新生成指定助手轮次；会话正在准备或执行请求时拒绝重试，已有成图时创建同级分支保留原图。 */
-export async function regenerateAgentAssistantMessage(conversationId: string, roundId: string) {
+/** 重新生成指定轮次并保留已保存原图；取得本页锁后复核会话，未知图片经用户再次确认才重发。 */
+export async function regenerateAgentAssistantMessage(conversationId: string, roundId: string, confirmUnknown = false) {
+  const owner = getGalleryTaskOwner()
+  const generationOwnerId = owner ? await owner : undefined
   const state = useStore.getState()
   const { settings, params, showToast } = state
   const normalizedSettings = normalizeSettings(settings)
@@ -2735,6 +2798,18 @@ export async function regenerateAgentAssistantMessage(conversationId: string, ro
     return
   }
 
+  if (!confirmUnknown && state.tasks.some((task) =>
+    (sourceRound.outputTaskIds.includes(task.id) || (task.agentConversationId === conversationId && task.agentRoundId === roundId)) &&
+    getTaskOutputSlots(task).some((slot) => isTaskOutputResultUnknown(task, slot)),
+  )) {
+    state.setConfirmDialog({
+      title: '确认重新生成本轮？',
+      message: '本轮有图片请求已经发送，最终结果待确认。重新生成可能再次计费，已保存的图片会保留。',
+      confirmText: '确认重新生成', cancelText: '暂不重试',
+      action: () => { void regenerateAgentAssistantMessage(conversationId, roundId, true) },
+    })
+    return
+  }
   const inputImageIds = uniqueIds(sourceRound.inputImageIds)
   const requestSettings = createSettingsForApiProfile(normalizedSettings, activeProfile)
   const imageRequestSettings = createSettingsForApiProfile(normalizedSettings, imageProfile)
@@ -2758,6 +2833,7 @@ export async function regenerateAgentAssistantMessage(conversationId: string, ro
           ? {
               ...round,
               outputTaskIds: [],
+              generationOwnerId,
               responseId: undefined,
               responseOutput: undefined,
               status: 'running',
@@ -2781,6 +2857,7 @@ export async function regenerateAgentAssistantMessage(conversationId: string, ro
   const newUserMessageId = genId()
   const newRound: AgentRound = {
     id: newRoundId,
+    generationOwnerId,
     index: sourceRound.index,
     parentRoundId: sourceRound.parentRoundId ?? null,
     userMessageId: newUserMessageId,
@@ -2937,12 +3014,16 @@ async function executeAgentRound(
         finishedAt: null,
         elapsed: null,
         sourceMode: 'agent',
+        galleryOwnerId: round.generationOwnerId,
         agentConversationId: conversationId,
         agentRoundId: roundId,
         agentMessageId: assistantMessageId,
         agentToolCallId: toolCallId,
         ...(options.agentBatchCallId ? { agentBatchCallId: options.agentBatchCallId } : {}),
         ...(options.agentBatchItemId ? { agentBatchItemId: options.agentBatchItemId } : {}),
+        ...(options.agentBatchItemId && IS_SITE_MODE && imageProfile.provider === 'openai'
+          ? { imageRequests: [{ state: 'queued', queuedAt: options.createdAt ?? Date.now() }] }
+          : {}),
       }
 
       taskIdByToolCallId.set(toolCallId, task.id)
@@ -2978,21 +3059,26 @@ async function executeAgentRound(
         revisedPromptByImage: image.revisedPrompt ? { [stored.id]: image.revisedPrompt } : undefined,
         rawResponsePayload,
         ...createTaskDonePatch(latestBeforeUpdate, Date.now()),
+        ...(latestBeforeUpdate.imageRequests?.[0] ? { imageRequests: [{ ...latestBeforeUpdate.imageRequests[0], state: 'saved', savedAt: Date.now() }] } : {}),
         agentToolAction: image.action,
       })
       useStore.getState().setTaskStreamPreview(taskId)
       return { taskId, committed: true }
     }
 
-    const failAgentImageTask = (toolCallId: string, error: string, rawResponsePayload?: string) => {
+    /** 结束失败图片卡片；已尝试发送却因传输中断而缺少终态时，记录结果待确认。 */
+    const failAgentImageTask = (toolCallId: string, error: string, rawResponsePayload?: string, resultUnknown = false) => {
       const taskId = taskIdByToolCallId.get(toolCallId)
       if (!taskId) return
       const latestTask = useStore.getState().tasks.find((task) => task.id === taskId)
       if (!latestTask || latestTask.status !== 'running') return
+      const slot = latestTask.imageRequests?.[0]
+      const unknown = resultUnknown && slot?.state === 'running'
 
       useStore.getState().setTaskStreamPreview(taskId)
       updateTaskInStore(taskId, {
-        ...createTaskErrorPatch(latestTask, error, Date.now()),
+        ...createTaskErrorPatch(latestTask, unknown ? `图片请求已发送，结果待确认。${error}` : error, Date.now()),
+        ...(slot ? { imageRequests: [{ ...slot, state: unknown ? 'unknown' : 'failed' }] } : {}),
         rawResponsePayload,
         falRecoverable: false,
         customRecoverable: false,
@@ -3137,9 +3223,25 @@ async function executeAgentRound(
       }
     }
 
-    /** 调用混合模式单图接口，出队前检查卡片是否仍存在，避免删除后继续发送。 */
+    /** 同步 Agent 单图队列状态；已入队卡片只有在网关明确拒收并退回队列后，才能从运行恢复为未发送。 */
+    const updateAgentImageQueueState = (taskId: string, state: 'queued' | 'running' | 'finished', position: number) => {
+      if (controller.signal.aborted) return
+      const task = useStore.getState().tasks.find((task) => task.id === taskId)
+      if (task?.status !== 'running') return
+      const slot = task.imageRequests?.[0]
+      const requeued = state === 'queued' && slot?.state === 'running'
+      updateTaskInStore(taskId, {
+        generationProgress: state === 'finished' ? undefined : { state, requestIndex: 0, queuePosition: position },
+        ...(state === 'running' ? { startedAt: Date.now() } : {}),
+        ...(requeued ? { imageRequests: [{ state: 'queued', queuedAt: Date.now() }] } : {}),
+      })
+    }
+
+    /** 调用混合模式单图接口；批次项使用对应的并发额度，出队前检查卡片是否仍存在。 */
     const callHybridImageApiSingle = async (opts: {
       taskId: string
+      agentBatch?: boolean
+      beforeStart?: () => Promise<void>
       prompt: string
       referenceImageDataUrls: string[]
       maskDataUrl?: string
@@ -3149,12 +3251,11 @@ async function executeAgentRound(
     }) => {
       const result = await callImageApi({
         settings: imageRequestSettings,
+        agentBatch: opts.agentBatch,
+        beforeStart: opts.beforeStart,
         signal: opts.signal,
         isCancelled: () => opts.signal.aborted || !useStore.getState().tasks.some((task) => task.id === opts.taskId),
-        onRequestState: (event) => {
-          if (opts.signal.aborted) return
-          updateTaskInStore(opts.taskId, { generationProgress: event.state === 'finished' ? undefined : { state: event.state, requestIndex: event.requestIndex, queuePosition: event.position } })
-        },
+        onRequestState: (event) => updateAgentImageQueueState(opts.taskId, event.state, event.position),
         prompt: replaceImageMentionsForApi(opts.prompt, opts.referenceImageDataUrls.length),
         params: opts.taskParams,
         inputImageDataUrls: opts.referenceImageDataUrls,
@@ -3298,6 +3399,16 @@ async function executeAgentRound(
 
       // 各卡片独立结算，按模型提供的顺序汇总；较慢的请求不会延迟其他卡片的失败提示。
       const batchResults = await Promise.all(batchExecutionItems.map(async ({ item, taskId, batchToolCallId, references, taskParams }) => {
+        /** 发出每次请求前先落盘；页面随后中断时应提示核对结果，避免误判为未发送。 */
+        const beforeStart = async () => {
+          const task = useStore.getState().tasks.find((task) => task.id === taskId)
+          if (controller.signal.aborted || task?.status !== 'running') throw createAgentAbortError()
+          const slot = task.imageRequests?.[0]
+          if (slot) {
+            const now = Date.now()
+            await updateTaskInStore(taskId, { startedAt: now, imageRequests: [{ ...slot, state: 'running', startedAt: now }] })
+          }
+        }
         /** 发布本项流式预览并暂存首张；取消或删除后的迟到事件直接丢弃。 */
         const onPartialImage = ({ image, partialImageIndex }: { image: string; partialImageIndex?: number }) => {
           if (controller.signal.aborted || !useStore.getState().tasks.some((task) => task.id === taskId)) return
@@ -3310,6 +3421,8 @@ async function executeAgentRound(
           const batchResult = requestSettings.agentApiConfigMode === 'hybrid'
             ? await callHybridImageApiSingle({
                 taskId,
+                agentBatch: true,
+                beforeStart,
                 prompt: item.prompt,
                 referenceImageDataUrls: references.dataUrls,
                 maskDataUrl: references.maskDataUrl,
@@ -3328,10 +3441,8 @@ async function executeAgentRound(
                 allowPromptRewrite: requestSettings.allowPromptRewrite,
                 signal: controller.signal,
                 isCancelled: () => !useStore.getState().tasks.some((task) => task.id === taskId),
-                onRequestState: (state, position) => {
-                  if (controller.signal.aborted) return
-                  updateTaskInStore(taskId, { generationProgress: state === 'finished' ? undefined : { state, requestIndex: 0, queuePosition: position }, ...(state === 'running' ? { startedAt: Date.now() } : {}) })
-                },
+                beforeStart,
+                onRequestState: (state, position) => updateAgentImageQueueState(taskId, state, position),
                 onPartialImage: shouldStreamAssistantMessage ? onPartialImage : undefined,
                 onImageToolCompleted: shouldStreamAssistantMessage
                   ? async (image) => {
@@ -3348,7 +3459,7 @@ async function executeAgentRound(
           }
           if (!batchResult.image) {
             const error = batchResult.error || '接口未返回图片数据'
-            failAgentImageTask(batchToolCallId, error, batchResult.rawResponsePayload)
+            failAgentImageTask(batchToolCallId, error, batchResult.rawResponsePayload, 'resultUnknown' in batchResult && batchResult.resultUnknown === true)
             return { taskId, id: item.id, status: 'error', error }
           }
           return committed ? { taskId, id: item.id, status: 'done' } : null
@@ -3358,7 +3469,7 @@ async function executeAgentRound(
             return { taskId, id: item.id, status: 'recovering' }
           }
           const error = err instanceof Error ? err.message : String(err)
-          failAgentImageTask(batchToolCallId, error)
+          failAgentImageTask(batchToolCallId, error, undefined, err instanceof ImageRequestOutcomeUnknownError)
           return { taskId, id: item.id, status: 'error', error }
         }
       }))
@@ -4293,11 +4404,8 @@ export async function retryTask(task: TaskRecord, requestIndex?: number, confirm
     ? missingSlots.filter((slot) => requestIndex === undefined || slot.requestIndex === requestIndex).map((slot) => slot.requestIndex)
     : undefined
   if (requestIndex !== undefined && !retryIndices?.length) return
-  const hasUnknownRequest = missingSlots.some((slot) => {
-    if (retryIndices && !retryIndices.includes(slot.requestIndex)) return false
-    const state = source.imageRequests?.[slot.requestIndex]?.state
-    return state === 'unknown' || state === 'running' || state === 'saving' || (!state && source.error === '请求中断')
-  })
+  const hasUnknownRequest = missingSlots.some((slot) =>
+    (!retryIndices || retryIndices.includes(slot.requestIndex)) && isTaskOutputResultUnknown(source, slot))
   if (!confirmUnknown && hasUnknownRequest) {
     useStore.getState().setConfirmDialog({
       title: '确认重新生成未知结果？',

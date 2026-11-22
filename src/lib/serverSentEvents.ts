@@ -1,5 +1,12 @@
+import { checkSiteUserSlot } from './siteUserConcurrency'
+import { ImageRequestOutcomeUnknownError, readImageTransport } from './imageApiShared'
+
 export interface ReadJsonServerSentEventsOptions {
   signals?: Array<AbortSignal | undefined>
+  /** 仅本站 Agent 图片批次提供，用来鉴别首个数据事件中的用户槽拒绝。 */
+  userSlotSignal?: AbortSignal
+  /** 用于区分读取期间的调用者主动取消和请求自身超时。 */
+  callerSignal?: AbortSignal
   formatErrorMessage?: (message: string) => string
   getEventErrorMessage?: (event: Record<string, unknown>) => string | null
   /** JSON 事件处理完成后判断是否已到协议终态，随后释放连接。 */
@@ -39,7 +46,15 @@ export async function readJsonServerSentEvents(
   if (!response.body) throw new Error('接口未返回可读取的流式响应')
 
   const signals = options.signals ?? []
-  throwIfAborted(...signals)
+  /** 读取时的本地超时可能已经送达服务端，主动取消使用调用者自身的中止原因。 */
+  const checkAbort = () => {
+    if (options.userSlotSignal?.aborted && !options.callerSignal?.aborted) {
+      const reason = options.userSlotSignal.reason
+      throw new ImageRequestOutcomeUnknownError(reason instanceof Error ? reason.message : '图片响应超时')
+    }
+    throwIfAborted(...signals)
+  }
+  checkAbort()
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
@@ -51,6 +66,7 @@ export async function readJsonServerSentEvents(
 
   /** 返回 true 表示当前块已结束整条流。 */
   const processBlock = async (block: string) => {
+    const firstData = !hasDataLine
     if (block.split(/\r?\n/).some((line) => line.startsWith('data:'))) hasDataLine = true
     const data = parseServerSentEventBlock(block, true)
     if (data === '[DONE]') return true
@@ -64,20 +80,21 @@ export async function readJsonServerSentEvents(
     }
     if (!event || typeof event !== 'object' || Array.isArray(event)) return
 
+    if (firstData) checkSiteUserSlot(response, event, options.userSlotSignal, true)
     const errorMessage = options.getEventErrorMessage?.(event as Record<string, unknown>)
     if (errorMessage) throw new Error(errorMessage)
 
-    throwIfAborted(...signals)
+    checkAbort()
     await onEvent(event as Record<string, unknown>)
-    throwIfAborted(...signals)
+    checkAbort()
     return options.isTerminalEvent?.(event as Record<string, unknown>)
   }
 
   try {
     while (true) {
-      throwIfAborted(...signals)
-      const { value, done } = await reader.read()
-      throwIfAborted(...signals)
+      checkAbort()
+      const { value, done } = await readImageTransport(reader.read(), options.userSlotSignal, options.callerSignal)
+      checkAbort()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
 
@@ -92,8 +109,9 @@ export async function readJsonServerSentEvents(
     }
 
     buffer += decoder.decode()
-    throwIfAborted(...signals)
-    if (buffer.trim()) await processBlock(buffer)
+    checkAbort()
+    if (buffer.trim() && await processBlock(buffer)) return
+    if (options.userSlotSignal && options.isTerminalEvent) throw new ImageRequestOutcomeUnknownError('连接已结束，未收到完整的图片结果。')
     if (!hasDataLine) {
       const message = '未从流式响应中解析到有效的 data 事件'
       throw new Error(options.formatErrorMessage?.(message) ?? message)

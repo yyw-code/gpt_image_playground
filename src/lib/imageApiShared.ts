@@ -1,6 +1,7 @@
 import type { AppSettings, ResponsesOutputItem, TaskParams } from '../types'
 import { blobToDataUrl } from './dataUrl'
 import { apiFetch, isTauri } from './platform'
+import { checkSiteUserSlot, SiteUserConcurrencyError } from './siteUserConcurrency'
 
 export const MIME_MAP: Record<string, string> = {
   png: 'image/png',
@@ -17,6 +18,10 @@ export interface CallApiOptions {
   prompt: string
   params: TaskParams
   nativeTransparentBackground?: boolean
+  /** 本站 Agent 批量工具的单图任务，加入对应的并发与退避调度。 */
+  agentBatch?: boolean
+  /** Agent 队列取得槽位后、开始发送前，等待本次尝试写入本地历史。 */
+  beforeStart?: () => Promise<void>
   /** 输入图片的 data URL 列表 */
   inputImageDataUrls: string[]
   maskDataUrl?: string
@@ -160,6 +165,26 @@ export function createRequestTimeoutError(timeoutSeconds: number) {
   return new DOMException(`请求超时：超过 ${timeoutSeconds} 秒仍未完成，请稍后重试或提高超时时间。`, 'AbortError')
 }
 
+/** 已经开始发送的图片请求在传输中断开，客户端无法判断服务端是否完成。 */
+export class ImageRequestOutcomeUnknownError extends Error {
+  /** 保留原传输错误的原因，便于用户核对记录。 */
+  constructor(message: string) {
+    super(message)
+    this.name = 'ImageRequestOutcomeUnknownError'
+  }
+}
+
+/** 仅包装实际发送或读取响应体的操作；本站批量中断转为待确认，用户主动停止保留原错误。 */
+export async function readImageTransport<T>(pending: Promise<T>, batchSignal?: AbortSignal, callerSignal?: AbortSignal): Promise<T> {
+  try {
+    return await pending
+  } catch (error) {
+    if (!batchSignal || callerSignal?.aborted) throw error
+    const reason = batchSignal.aborted ? batchSignal.reason : error
+    throw new ImageRequestOutcomeUnknownError(reason instanceof Error ? reason.message : String(reason))
+  }
+}
+
 /** 排除明确与流式无关的状态码后追加提示 */
 export function maybeAppendStreamingHint(message: string, status: number, streamImages?: boolean): string {
   const transparentMessage = maybeAppendTransparentBackgroundHint(message)
@@ -223,12 +248,13 @@ export async function fetchImageUrlAsDataUrl(url: string, fallbackMime: string, 
   return blobToDataUrl(blob, fallbackMime)
 }
 
-/** 读取接口错误；图片网关并发限制补充中文说明，并保留原始消息便于排查。 */
-export async function getApiErrorMessage(response: Response): Promise<string> {
+/** 读取接口错误；仅指定本站批量请求信号时，将明确未受理的用户槽拒绝交给排队层。 */
+export async function getApiErrorMessage(response: Response, userSlotSignal?: AbortSignal): Promise<string> {
   let errorMsg = `HTTP ${response.status}`
   const textResponse = response.clone()
   try {
     const errJson = await response.json()
+    checkSiteUserSlot(response, errJson, userSlotSignal)
     if (errJson.error?.message) errorMsg = errJson.error.message
     else if (typeof errJson.detail === 'string') errorMsg = errJson.detail
     else if (Array.isArray(errJson.detail)) errorMsg = errJson.detail.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)).join('\n')
@@ -237,7 +263,8 @@ export async function getApiErrorMessage(response: Response): Promise<string> {
     if (errJson.error?.code === 'gateway_concurrency_limit' && String(errorMsg).includes('Image generation concurrency')) {
       errorMsg = `图片生成通道繁忙，等待后仍未获得空位，请稍后手动重试。\n原始错误：${errorMsg}`
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof SiteUserConcurrencyError) throw err
     try {
       errorMsg = await textResponse.text()
     } catch {

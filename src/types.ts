@@ -294,7 +294,7 @@ export type TaskStatus = 'running' | 'done' | 'error'
 
 export interface TaskRecord {
   id: string
-  /** 网页画廊任务所属页面的存活锁，用于区分其他标签正在生成和已中断的旧请求。 */
+  /** 网页画廊与 Agent 图片任务共用的存活锁；沿用历史字段名以兼容已有任务。 */
   galleryOwnerId?: string
   /** 新版本来源及本次分组；旧记录缺省，每个版本仍独立保存完整生成快照。 */
   regeneration?: ImageRegenerationTarget & { mode: 'edit' | 'rerun'; groupId: string }
@@ -421,6 +421,8 @@ export interface AgentMessage {
 
 export interface AgentRound {
   id: string
+  /** 执行本轮的网页存活锁；旧轮次及不支持 Web Locks 的环境没有此字段。 */
+  generationOwnerId?: string
   index: number
   parentRoundId?: string | null
   userMessageId: string

@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef, type ReactNode } from 'react'
 import type { TaskRecord } from '../types'
-import { getTaskOutputSlots } from '../lib/taskOutputRetry'
+import { getTaskOutputSlots, isTaskOutputResultUnknown } from '../lib/taskOutputRetry'
 import { useStore, retryTask } from '../store'
 import { ensureImageThumbnailCached, subscribeImageThumbnail } from '../lib/imageCache'
 import { useNearViewport } from '../hooks/useNearViewport'
@@ -9,7 +9,7 @@ import { getParamDisplay, ActualValueBadge, getImageParameterCheck, getTaskImage
 import { DEFAULT_FAL_MODEL, DEFAULT_IMAGES_MODEL } from '../lib/apiProfiles'
 import { isAgentTaskPromptPending } from '../lib/taskPromptDisplay'
 import { getTaskPromptText } from '../lib/promptImageMentions'
-import { getTaskGenerationLabel } from '../lib/taskProgress'
+import { getTaskGenerationLabel, isTaskQueued } from '../lib/taskProgress'
 import { CodeIcon, TransparentBgIcon, CollectionManageIcon } from './icons'
 import ViewportTooltip from './ViewportTooltip'
 
@@ -63,7 +63,7 @@ function TaskActionButton({
   )
 }
 
-/** 展示任务、参数及整理入口；分组按整个任务移动，不改变逐图参数核对。 */
+/** 展示任务、逐图结果和整理入口，中断时区分已知失败、未发送和待确认的图片。 */
 export default function TaskCard({
   task,
   onReuse,
@@ -308,7 +308,8 @@ export default function TaskCard({
   const showSwipeAction = swipeActionActive
   const isFalReconnecting = task.status === 'error' && task.falRecoverable
   const isCustomReconnecting = task.status === 'error' && task.customRecoverable
-  const showRunningTimer = task.status === 'running' && task.generationProgress?.state !== 'queued' || isFalReconnecting || isCustomReconnecting
+  const queued = isTaskQueued(task)
+  const showRunningTimer = task.status === 'running' && !queued || isFalReconnecting || isCustomReconnecting
   const swipeBgClass = showSwipeAction
     ? swipeStartedSelected
       ? 'bg-gray-500 dark:bg-gray-600'
@@ -332,7 +333,10 @@ export default function TaskCard({
   const isAgentTask = task.sourceMode === 'agent' || Boolean(task.agentConversationId || task.agentRoundId)
   const showPendingPrompt = isAgentTaskPromptPending(task)
   const showN = !isAgentTask && (task.params.n > 1 || nDisplay.isMismatch)
-  const outputErrorCount = getTaskOutputSlots(task).filter((slot) => !slot.imageId).length
+  const missingOutputs = getTaskOutputSlots(task).filter((slot) => !slot.imageId)
+  const outputErrorCount = missingOutputs.length
+  const unknownOutputCount = missingOutputs.filter((slot) => isTaskOutputResultUnknown(task, slot)).length
+  const allUnsent = outputErrorCount > 0 && missingOutputs.every((slot) => task.imageRequests?.[slot.requestIndex]?.state === 'queued')
   const outputSuccessCount = task.outputImages?.length ?? 0
   const parameterChecks = task.outputImages.map((imageId) => getImageParameterCheck(task, getTaskImageActualParams(task, imageId)))
   const parameterMismatchCount = parameterChecks.filter((check) => check.mismatches.length).length
@@ -343,6 +347,8 @@ export default function TaskCard({
   const defaultModelForProvider = task.apiProvider === 'fal' ? DEFAULT_FAL_MODEL : DEFAULT_IMAGES_MODEL
   const showModel = task.apiModel && task.apiModel !== defaultModelForProvider
   const isInterrupted = task.status === 'error' && task.error === '已停止生成。'
+  const showWarning = isInterrupted || unknownOutputCount > 0 || allUnsent
+  const errorLabel = hasPartialOutputFailure ? '部分成功' : isInterrupted ? '已停止' : unknownOutputCount ? '结果待确认' : allUnsent ? '未发送' : '失败'
 
   return (
     <div className="relative rounded-xl">
@@ -482,7 +488,7 @@ export default function TaskCard({
           {task.status === 'error' && !isFalReconnecting && !thumbSrc && (
             <div className="flex flex-col items-center gap-1 px-2">
               <svg
-                className={`w-7 h-7 ${isInterrupted ? 'text-yellow-400' : 'text-red-400'}`}
+                className={`w-7 h-7 ${showWarning ? 'text-yellow-400' : 'text-red-400'}`}
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -494,8 +500,8 @@ export default function TaskCard({
                   d="M12 9v2m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
                 />
               </svg>
-              <span className={`text-xs text-center leading-tight ${isInterrupted ? 'text-yellow-500' : 'text-red-400'}`}>
-                {hasPartialOutputFailure ? '部分成功' : isInterrupted ? '已停止' : '失败'}
+              <span className={`text-xs text-center leading-tight ${showWarning ? 'text-yellow-500' : 'text-red-400'}`}>
+                {errorLabel}
               </span>
             </div>
           )}
@@ -539,7 +545,7 @@ export default function TaskCard({
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                 </svg>
-                {task.generationProgress?.state === 'queued' ? '排队中' : duration}
+                {queued ? '排队中' : duration}
               </span>
             ) : (
               <>
@@ -664,7 +670,7 @@ export default function TaskCard({
               {task.status === 'running' && task.imageRequests && ` · 进行中 ${task.imageRequests.filter((item) => item.state === 'running' || item.state === 'saving').length}`}
               {task.imageRequests?.some((item) => item.state === 'queued') && ` · 未发送 ${task.imageRequests.filter((item) => item.state === 'queued').length}`}
               {task.imageRequests?.some((item) => item.state === 'failed') && ` · 失败 ${task.imageRequests.filter((item) => item.state === 'failed').length}`}
-              {task.imageRequests?.some((item) => item.state === 'unknown') && ' · 有结果待确认'}
+              {unknownOutputCount > 0 && ` · 结果待确认 ${unknownOutputCount} 张`}
             </div>}
             {parameterChecks.length > 0 && (parameterMismatchCount > 0 || parameterUnverifiedCount > 0) && (
               <div className={`text-xs ${parameterMismatchCount ? 'text-amber-700 dark:text-amber-300' : 'text-gray-500'}`} title="按每张图片核对任务设置；质量仅核对接口回显，未知值不算符合，不自动重试。">

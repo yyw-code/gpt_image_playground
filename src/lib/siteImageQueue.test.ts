@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS } from '../types'
 import { createDefaultOpenAIProfile, normalizeSettings } from './apiProfiles'
 import { callImageApi } from './api'
@@ -25,11 +25,117 @@ beforeEach(() => {
   occupied = Array.from({ length: 9 }, () => enqueueImageRequest(() => gate))
 })
 
+it.each(['原生 Responses', '混合 Images', '混合 Responses'] as const)('%s 只有用户槽明确拒绝才等待并再次发出同一请求', async (route) => {
+  vi.useFakeTimers()
+  const detail = { type: 'rate_limit_error', code: 'gateway_concurrency_limit', message: 'Concurrency limit exceeded for user, please retry later' }
+  const rejection = route === '混合 Images' ? Response.json({ error: detail }, { status: 429 }) : new Response(
+    `: PING\n\ndata: ${JSON.stringify({ type: 'response.failed', response: { status: 'failed', output: [], error: detail } })}\n\n`,
+    { headers: { 'Content-Type': 'text/event-stream' } },
+  )
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(rejection).mockResolvedValueOnce(response())
+  const imageProfile = { ...profile, apiMode: route === '混合 Images' ? 'images' as const : 'responses' as const, streamImages: true }
+  const pending = route === '原生 Responses'
+    ? callBatchImageSingle({ profile: imageProfile, params: DEFAULT_PARAMS, prompt: 'cat', batchItemId: 'one', referenceImageDataUrls: [] })
+    : callImageApi({ settings: normalizeSettings({ profiles: [imageProfile] }), agentBatch: true, params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat' })
+  await vi.advanceTimersByTimeAsync(1999)
+  expect(fetchMock).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(1)
+  const result = await pending
+  expect('images' in result ? result.images.length : Boolean(result.image)).toBeTruthy()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  expect(fetchMock.mock.calls[0][1]?.body).toBe(fetchMock.mock.calls[1][1]?.body)
+})
+
+it('原生批量已交付预览时保留之后的 SSE 用户槽错误且只请求一次', async () => {
+  const message = 'Concurrency limit exceeded for user, please retry later'
+  const events = [
+    { type: 'response.image_generation_call.partial_image', partial_image_b64: 'YWJj' },
+    { type: 'response.failed', response: { status: 'failed', output: [], error: { code: 'gateway_concurrency_limit', message } } },
+  ]
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+    events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'Content-Type': 'text/event-stream' } },
+  ))
+  const onPartialImage = vi.fn()
+  const result = await callBatchImageSingle({ profile: { ...profile, apiMode: 'responses', streamImages: true }, params: DEFAULT_PARAMS, prompt: 'cat', batchItemId: 'one', referenceImageDataUrls: [], onPartialImage })
+  expect(result.error).toContain(message)
+  expect(onPartialImage).toHaveBeenCalledOnce()
+  expect(fetchMock).toHaveBeenCalledOnce()
+})
+
 afterEach(async () => {
   releaseOccupied()
   await Promise.all(occupied)
   vi.restoreAllMocks()
   vi.useRealTimers()
+})
+
+describe.each(['原生 Responses', '混合 Images', '混合 Responses'] as const)('%s 的结果待确认标记', (route) => {
+  it.each(['连接断开', 'JSON 断流', 'SSE 断流', '只收到预览就 EOF', '请求超时', '流读取超时', '上游明确拒绝', '主动取消', '流读取主动取消'] as const)('%s 时只发送一次', async (failure) => {
+    const caller = new AbortController()
+    const responses = route !== '混合 Images'
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+      if (failure === '连接断开') throw new TypeError('offline')
+      if (failure === '上游明确拒绝') return Response.json({ error: { message: 'network timeout in policy name' } }, { status: 400 })
+      if (failure === '请求超时' || failure === '主动取消') {
+        if (failure === '主动取消') queueMicrotask(() => caller.abort())
+        return new Promise<Response>((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }))
+      }
+      const preview = responses ? { type: 'response.image_generation_call.partial_image', partial_image_b64: 'YWJj' } : { type: 'image_generation.partial_image', b64_json: 'YWJj' }
+      return new Response(new ReadableStream({
+        start(controller) {
+          if (failure === '流读取主动取消' || failure === '流读取超时') {
+            controller.enqueue(new TextEncoder().encode(': PING\n\n'))
+            if (failure === '流读取主动取消') setTimeout(() => caller.abort(), 10)
+          } else if (failure === '只收到预览就 EOF') {
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(preview)}\n\n`))
+            controller.close()
+          } else controller.error(new TypeError('读取传输中断'))
+        },
+      }), { headers: { 'Content-Type': failure === 'JSON 断流' ? 'application/json' : 'text/event-stream' } })
+    })
+    const imageProfile = { ...profile, apiMode: responses ? 'responses' as const : 'images' as const, streamImages: true, timeout: 0.1 }
+    const unknown = failure !== '上游明确拒绝' && failure !== '主动取消' && failure !== '流读取主动取消'
+    if (route === '原生 Responses') {
+      const result = await callBatchImageSingle({ profile: imageProfile, params: DEFAULT_PARAMS, prompt: 'cat', signal: caller.signal, batchItemId: 'one', referenceImageDataUrls: [] })
+      expect(result.error).toBeTruthy()
+      expect(Boolean(result.resultUnknown)).toBe(unknown)
+    } else {
+      const error = await callImageApi({ settings: normalizeSettings({ profiles: [imageProfile] }), agentBatch: true, params: DEFAULT_PARAMS, inputImageDataUrls: [], signal: caller.signal, prompt: 'cat' }).catch((err: Error) => err)
+      expect(error).toBeInstanceOf(Error)
+      expect(error instanceof Error && error.name === 'ImageRequestOutcomeUnknownError').toBe(unknown)
+    }
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+})
+
+it.each(['原生', '混合'] as const)('本站%s Responses 收到完整图项后仅 EOF 仍只交付一次', async (route) => {
+  const item = { type: 'response.output_item.done', item: { id: 'final', type: 'image_generation_call', result: 'YWJj' } }
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+    `data: ${JSON.stringify(item)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } },
+  ))
+  const imageProfile = { ...profile, apiMode: 'responses' as const, streamImages: true }
+  const saved = vi.fn()
+  if (route === '原生') {
+    const result = await callBatchImageSingle({ profile: imageProfile, params: DEFAULT_PARAMS, batchItemId: 'one', referenceImageDataUrls: [], prompt: 'cat', onImageToolCompleted: saved })
+    expect(result.error).toBeNull()
+    expect(result.resultUnknown).toBeUndefined()
+    expect(result.image?.dataUrl).toBe('data:image/png;base64,YWJj')
+  } else {
+    const result = await callImageApi({ settings: normalizeSettings({ profiles: [imageProfile] }), agentBatch: true, params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat', onImageResult: saved })
+    expect(result.images).toEqual(['data:image/png;base64,YWJj'])
+  }
+  expect(saved).toHaveBeenCalledOnce()
+  expect(fetchMock).toHaveBeenCalledOnce()
+})
+
+it('原生批次只有文字项完成后断流，图片仍待确认', async () => {
+  const item = { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '正在生成' }] } }
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+    `data: ${JSON.stringify(item)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } },
+  ))
+  const result = await callBatchImageSingle({ profile: { ...profile, apiMode: 'responses', streamImages: true }, params: DEFAULT_PARAMS, batchItemId: 'one', prompt: 'cat', referenceImageDataUrls: [] })
+  expect(result.resultUnknown).toBe(true)
+  expect(fetchMock).toHaveBeenCalledOnce()
 })
 
 it('多图 Images、其他任务的 Responses 和 Agent 单图工具共享十槽队列，饱和后 FIFO 等待', async () => {

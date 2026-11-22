@@ -10,7 +10,7 @@ const THUMBNAIL_VERSION = 2
 export const CURRENT_THUMBNAIL_VERSION = THUMBNAIL_VERSION
 
 // 底层存取按平台转发：网页版用 IndexedDB，客户端用 Rust 侧的 SQLite 与图片文件；标注类型以约束两套实现接口一致
-const backend: typeof indexedDbBackend = isTauri ? tauriBackend : indexedDbBackend
+const backend: Omit<typeof indexedDbBackend, 'readObservedGenerations'> = isTauri ? tauriBackend : indexedDbBackend
 
 export const {
   addTaskIfMissing,
@@ -37,6 +37,9 @@ export const {
   deleteImage,
   clearImages,
 } = backend
+
+// 只在支持 Web Locks 的网页观察页使用；桌面恢复不依赖 IndexedDB。
+export { readObservedGenerations } from './dbIndexedDb'
 
 // ===== Thumbnails =====
 

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { initStore, useStore } from './store'
+import { initStore, refreshObservedGenerations, useStore } from './store'
+import { hasObservedGenerations } from './lib/observedGenerations'
 import { clearUrlSettingParams, hasUrlSettingParams } from './lib/urlSettings'
 import { createDefaultOpenAIProfile, hasDefaultPresetConfig, isAgentTextApiProfile, normalizeSettings } from './lib/apiProfiles'
 import { getCustomProviderConfigUrl, hasEmbeddedDefaultConfig, loadCustomProviderSettingsFromUrl, loadEmbeddedDefaultConfig } from './lib/customProviderConfigUrl'
@@ -44,7 +45,7 @@ let defaultConfigImportStarted = false
 // 预留桌面原有的单行参数栏和操作按钮所需宽度。
 const DESKTOP_HISTORY_QUERY = '(min-width: 1280px)'
 
-/** 初始化工作台并协调大屏历史面板布局；切换设置页时保留输入上下文与面板开合。 */
+/** 初始化工作台与历史布局，保留输入上下文，并在观察其他页面的生成任务时更新进度。 */
 export default function App() {
   const appMode = useStore((s) => s.appMode)
   const showSettings = useStore((s) => s.showSettings)
@@ -57,6 +58,7 @@ export default function App() {
   const [desktopLayout, setDesktopLayout] = useState(() => window.matchMedia(DESKTOP_HISTORY_QUERY).matches)
   const [historyOpen, setHistoryOpen] = useState(true)
   const desktopHistory = desktopLayout && appMode === 'agent'
+  const observingGeneration = useStore(hasObservedGenerations)
   useDockerApiUrlMigrationNotice()
   useAppFonts()
   useGlobalClickSuppression()
@@ -65,6 +67,28 @@ export default function App() {
   useAutoUpdateCheck(!IS_SITE_MODE && autoCheckUpdate)
   // 运行中的链接导入要等启动时的预置配置写入完，否则会被启动流程覆盖
   useImportLinks(startupImportDone)
+
+  // 返回标签时立即复核；仅在观察别页生成且页面可见期间低频读取共享存储。
+  useEffect(() => {
+    if (!observingGeneration) return
+    let pending = false
+    /** 可见时读取外页任务的最新记录，同一时间只执行一次。 */
+    const refresh = async () => {
+      if (pending || document.hidden) return
+      pending = true
+      try { await refreshObservedGenerations() } catch (err) {
+        console.warn('暂时无法读取其他页面的生成状态', err)
+      } finally { pending = false }
+    }
+    const timer = window.setInterval(refresh, 5000)
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [observingGeneration])
 
   // 桌面历史面板独立记住开合，窄屏继续使用原有抽屉与历史弹窗。
   useEffect(() => {

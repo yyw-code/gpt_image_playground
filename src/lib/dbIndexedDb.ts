@@ -122,6 +122,26 @@ export function clearTasks(): Promise<undefined> {
 
 // ===== Agent conversations =====
 
+/** 网页观察页只按 ID 读取外页会话、任务及这些轮次新生成的任务，不读取图片或发起恢复请求。 */
+export async function readObservedGenerations(rounds: ReadonlyMap<string, ReadonlySet<string>>, taskIds: ReadonlySet<string>) {
+  const conversations = new Map<string, AgentConversation>()
+  const tasks = new Map<string, TaskRecord>()
+  const ids = new Set(taskIds)
+  await Promise.all([...rounds].map(async ([id, roundIds]) => {
+    const row = await dbTransaction<AgentConversation | undefined>(STORE_AGENT_CONVERSATIONS, 'readonly', (table) => table.get(id))
+    if (!row) return
+    conversations.set(id, row)
+    for (const round of row.rounds) {
+      if (roundIds.has(round.id)) for (const taskId of round.outputTaskIds) ids.add(taskId)
+    }
+  }))
+  await Promise.all([...ids].map(async (id) => {
+    const row = await dbTransaction<TaskRecord | undefined>(STORE_TASKS, 'readonly', (table) => table.get(id))
+    if (row) tasks.set(id, row)
+  }))
+  return { conversations, tasks }
+}
+
 export function getAllAgentConversations(): Promise<AgentConversation[]> {
   return dbTransaction(STORE_AGENT_CONVERSATIONS, 'readonly', (s) => s.getAll())
 }

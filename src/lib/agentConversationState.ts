@@ -14,21 +14,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
-function normalizeAgentRound(value: unknown, fallbackIndex: number): AgentRound | null {
+/** 校验历史轮次；仅在运行页面仍持锁时保留进行中状态。 */
+function normalizeAgentRound(value: unknown, fallbackIndex: number, liveOwners: ReadonlySet<string>): AgentRound | null {
   if (!isRecord(value)) return null
   const round = value as Partial<AgentRound>
   if (typeof round.id !== 'string' || !round.id) return null
   if (typeof round.userMessageId !== 'string' || !round.userMessageId) return null
 
-  const status = round.status === 'running'
-    ? 'error'
-    : round.status === 'error' || round.status === 'done'
-    ? round.status
-    : 'done'
+  const liveOwner = round.status === 'running' && typeof round.generationOwnerId === 'string' && liveOwners.has(round.generationOwnerId)
+  const status = liveOwner ? 'running' : round.status === 'running' || round.status === 'error' ? 'error' : 'done'
   const responseOutput = Array.isArray(round.responseOutput) ? normalizeResponsesOutputItems(round.responseOutput) : undefined
 
   return {
     id: round.id,
+    ...(liveOwner ? { generationOwnerId: round.generationOwnerId } : {}),
     index: typeof round.index === 'number' ? round.index : fallbackIndex + 1,
     parentRoundId: typeof round.parentRoundId === 'string' ? round.parentRoundId : null,
     userMessageId: round.userMessageId,
@@ -69,7 +68,8 @@ function normalizeAgentMessage(value: unknown): AgentMessage | null {
   }
 }
 
-export function normalizeAgentConversations(value: unknown): AgentConversation[] {
+/** 恢复会话、消息和分支；只在本机启动与观察其他页面时传入活跃生成锁，导入备份不继承运行状态。 */
+export function normalizeAgentConversations(value: unknown, liveOwners: ReadonlySet<string> = new Set()): AgentConversation[] {
   if (!Array.isArray(value)) return []
 
   const conversationIds = new Set<string>()
@@ -84,7 +84,7 @@ export function normalizeAgentConversations(value: unknown): AgentConversation[]
     .map((conversation) => {
       const roundIds = new Set<string>()
       const normalizedRounds = Array.isArray(conversation.rounds)
-        ? conversation.rounds.map(normalizeAgentRound).filter((round): round is AgentRound => {
+        ? conversation.rounds.map((round, index) => normalizeAgentRound(round, index, liveOwners)).filter((round): round is AgentRound => {
             if (!round || roundIds.has(round.id)) return false
             roundIds.add(round.id)
             return true

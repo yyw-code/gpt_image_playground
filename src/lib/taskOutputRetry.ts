@@ -17,16 +17,23 @@ export function getTaskOutputSlots(task: OutputTask) {
   })
 }
 
-/** 优先根据已保存图片和逐图请求状态展示结果，避免把未发送、未知结果统称失败。 */
+/** 判断缺图是否可能已在服务端生成，供中断提示与手动补图确认共用。旧记录缺少逐图状态时保守处理。 */
+export function isTaskOutputResultUnknown(task: OutputTask, slot: ReturnType<typeof getTaskOutputSlots>[number]) {
+  if (slot.imageId) return false
+  const state = task.imageRequests?.[slot.requestIndex]?.state
+  if (!state) return task.error === '请求中断'
+  return state === 'unknown' || (task.status !== 'running' && (state === 'running' || state === 'saving'))
+}
+
+/** 优先展示已保存图片，区分排队、运行、明确失败和可能已生成的中断请求。 */
 export function getTaskOutputSlotLabel(task: OutputTask, slot: ReturnType<typeof getTaskOutputSlots>[number]) {
   if (slot.imageId) return '已成功'
+  if (isTaskOutputResultUnknown(task, slot)) return '结果待确认'
   const state = task.imageRequests?.[slot.requestIndex]?.state
-  if (state === 'unknown') return '结果未知'
   if (state === 'queued') return '未发送'
-  if (state === 'running') return task.status === 'running' ? '生成中' : '结果未知'
-  if (state === 'saving') return task.status === 'running' ? '保存中' : '结果未知'
+  if (state === 'running') return '生成中'
+  if (state === 'saving') return '保存中'
   if (state === 'failed') return '生成失败'
-  if (task.error === '请求中断') return '未完成'
   return slot.error ? '生成失败' : '未完成'
 }
 

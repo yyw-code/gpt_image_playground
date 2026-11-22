@@ -1,7 +1,7 @@
 import { useEffect, useState, useMemo, useRef } from 'react'
-import { getTaskOutputSlots, getTaskOutputSlotLabel } from '../lib/taskOutputRetry'
+import { getTaskOutputSlots, getTaskOutputSlotLabel, isTaskOutputResultUnknown } from '../lib/taskOutputRetry'
 import { getImageRegenerationTargets, getImageVersions } from '../lib/imageRegeneration'
-import { getTaskGenerationLabel } from '../lib/taskProgress'
+import { getTaskGenerationLabel, isTaskQueued } from '../lib/taskProgress'
 import { useStore, reuseConfig, openImageRegeneration, removeTask, showCodexCliPrompt, getCodexCliPromptKey, retryTask } from '../store'
 import { useCloseOnEscape } from '../hooks/useCloseOnEscape'
 import { usePreventBackgroundScroll } from '../hooks/usePreventBackgroundScroll'
@@ -23,7 +23,7 @@ import { CloseIcon, CodeIcon, CopyIcon, DownloadIcon, EditIcon, LinkIcon, TrashI
 import ViewportTooltip from './ViewportTooltip'
 import { CommentBadge } from './CommentMarks'
 
-/** 展示任务和逐图实际参数；新任务分开展示目标比例与原图像素，旧任务沿用原核对基准。 */
+/** 展示任务和逐图实际参数，按原编号说明未发送、待确认或已完成的结果。 */
 export default function DetailModal() {
   const tasks = useStore((s) => s.tasks)
   const detailTaskId = useStore((s) => s.detailTaskId)
@@ -166,6 +166,7 @@ export default function DetailModal() {
   const currentOutputImageId = currentOutputSlot?.imageId || ''
   const currentOutputImageIndex = currentOutputSlot?.outputImageIndex ?? -1
   const currentOutputError = currentOutputSlot?.error || ''
+  const currentOutputUnknown = Boolean(task && currentOutputSlot && isTaskOutputResultUnknown(task, currentOutputSlot))
   const currentOriginalOutputImageId = currentOutputImageIndex >= 0 ? task?.transparentOriginalImages?.[currentOutputImageIndex] || '' : ''
   const currentOutputPreviewSrc = currentOutputImageId ? outputPreviewSrcs[currentOutputImageId] || '' : ''
 
@@ -274,8 +275,9 @@ export default function DetailModal() {
   }
 
   /** 等待时展示排队状态，实际请求开始后计算执行耗时。 */
+  /** 优先显示排队状态，已开始的任务按实际发送时间或历史耗时展示。 */
   const formatDuration = () => {
-    if (task.status === 'running' && task.generationProgress?.state === 'queued') return '排队中'
+    if (isTaskQueued(task)) return '排队中'
     if (task.status === 'running' || isFalReconnecting || isCustomReconnecting) {
       const seconds = Math.max(0, Math.floor((now - (task.startedAt ?? task.createdAt)) / 1000))
       const mm = String(Math.floor(seconds / 60)).padStart(2, '0')
@@ -611,10 +613,11 @@ export default function DetailModal() {
           )}
           {showOutputSlots && currentOutputError && (
             <div className="w-full max-w-md px-4 text-center">
-              <svg className="w-10 h-10 text-red-400 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg className={`w-10 h-10 mx-auto mb-2 ${currentOutputUnknown ? 'text-amber-500' : 'text-red-400'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
               </svg>
-              <p className="text-sm font-medium text-red-500">第 {currentOutputSlot.requestIndex + 1} 张{getTaskOutputSlotLabel(task, currentOutputSlot)}</p>
+              <p className={`text-sm font-medium ${currentOutputUnknown ? 'text-amber-600' : 'text-red-500'}`}>第 {currentOutputSlot.requestIndex + 1} 张{getTaskOutputSlotLabel(task, currentOutputSlot)}</p>
+              {currentOutputUnknown && <p className="mt-2 text-sm text-amber-600">服务端可能已生成这张图。请先核对用量记录，再决定是否重试。</p>}
               <p
                 className="mt-2 overflow-hidden whitespace-pre-line text-sm leading-6 text-red-500 break-words"
                 style={{
@@ -1135,7 +1138,7 @@ export default function DetailModal() {
               const nextIndex = getTaskOutputSlots(version).findIndex((item) => item.requestIndex === slot.requestIndex)
               if (version.id === task.id) setImageIndex(Math.max(0, nextIndex))
               else { versionSelectionRef.current = { taskId: version.id, index: Math.max(0, nextIndex) }; setDetailTaskId(version.id) }
-            }}>{index === 0 ? '原图' : `版本 ${index + 1}`} · {slot.imageId ? '已完成' : version.status === 'running' ? '生成中' : '失败'}</button>)}</div>
+            }}>{index === 0 ? '原图' : `版本 ${index + 1}`} · {slot.imageId ? '已完成' : version.status === 'running' ? '生成中' : getTaskOutputSlotLabel(version, slot)}</button>)}</div>
             <div className="mt-3 flex flex-wrap gap-3 text-xs text-blue-500">
               <button disabled={!currentOutputImageId} className="disabled:opacity-40" onClick={() => { if (currentOutputImageId) { openImageRegeneration([{ taskId: task.id, requestIndex: currentOutputSlot.requestIndex, imageId: currentOutputImageId }], 'rerun'); setDetailTaskId(null) } }}>按原提示词重生成这张</button>
               {getImageRegenerationTargets([task]).length > 1 && <button onClick={() => { openImageRegeneration(getImageRegenerationTargets([task])); setDetailTaskId(null) }}>批量重新生成…</button>}

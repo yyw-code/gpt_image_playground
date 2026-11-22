@@ -128,6 +128,19 @@ describe('agent conversation state', () => {
     expect(normalized[0].messages.map((message) => message.id)).toEqual(['user-round-a'])
   })
 
+  it('只保留由活跃页面执行的轮次，备份及旧轮次按已中断恢复', () => {
+    const owner = 'gpt-image-playground:gallery-owner:active'
+    const value = [{ id: 'c', rounds: [
+      { ...round('live', null, 1), status: 'running', generationOwnerId: owner },
+      { ...round('legacy', 'live', 2), status: 'running' },
+      { ...round('closed', 'legacy', 3), status: 'running', generationOwnerId: 'gone' },
+    ], messages: [] }]
+    const restored = normalizeAgentConversations(value, new Set([owner]))[0].rounds
+    expect(restored.map((item) => item.status)).toEqual(['running', 'error', 'error'])
+    expect(restored[0].generationOwnerId).toBe(owner)
+    expect(normalizeAgentConversations(value)[0].rounds.every((item) => item.status === 'error')).toBe(true)
+  })
+
   it('filters malformed response output items while preserving unknown typed items', () => {
     const normalized = normalizeAgentConversations([{
       id: 'conversation-a',

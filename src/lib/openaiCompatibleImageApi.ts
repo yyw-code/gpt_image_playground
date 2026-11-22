@@ -8,6 +8,8 @@ import {
   assertMaskEditFileSize,
   appendStreamingFormatHint,
   createRequestTimeoutError,
+  ImageRequestOutcomeUnknownError,
+  readImageTransport,
   maybeAppendStreamingHint,
   type CallApiOptions,
   type CallApiResult,
@@ -290,12 +292,14 @@ function eventToImageResponseItem(event: Record<string, unknown>): ImageResponse
   }
 }
 
-/** 读取单次 Images 生成或编辑，最终图或完整结果到达时结束，预览仅用于展示。 */
+/** 读取单次 Images 生成或编辑，最终图到达时结束；批量可识别首个数据事件中的用户槽拒绝。 */
 async function parseImagesApiStreamResponse(
   response: Response,
   mime: string,
   onPartialImage?: CallApiOptions['onPartialImage'],
   signal?: AbortSignal,
+  userSlotSignal?: AbortSignal,
+  callerSignal?: AbortSignal,
 ): Promise<CallApiResult> {
   const completedItems: ImageResponseItem[] = []
   let resultPayload: ImageApiResponse | null = null
@@ -324,6 +328,8 @@ async function parseImagesApiStreamResponse(
     }
   }, {
     signals: [signal],
+    userSlotSignal,
+    callerSignal,
     isTerminalEvent: (event) => event.object === 'image.generation.result' || event.object === 'image.edit.result'
       || event.type === 'image_generation.completed' || event.type === 'image_edit.completed',
     formatErrorMessage: appendStreamingFormatHint,
@@ -335,6 +341,7 @@ async function parseImagesApiStreamResponse(
   }
 
   if (!completedItems.length) {
+    if (userSlotSignal) throw new ImageRequestOutcomeUnknownError('流式接口未返回最终图片数据')
     throw new Error('流式接口未返回最终图片数据')
   }
 
@@ -384,12 +391,13 @@ function getResponsesStreamPayload(event: Record<string, unknown>): ResponsesApi
   return null
 }
 
-/** 合并逐项交付的最终图与整条响应，仅在传输中断时允许使用已经完整接收的图片。 */
+/** 合并逐项最终图与整条响应，断流时保留已收到图片；批量参数仅允许识别首次用户槽拒绝。 */
 async function parseResponsesApiStreamResponse(
   response: Response,
   mime: string,
   opts: Pick<CallApiOptions, 'onPartialImage' | 'onImageItemCompleted' | 'signal'>,
   signal: AbortSignal,
+  userSlotSignal?: AbortSignal,
 ): Promise<CallApiResult> {
   let completedPayload: ResponsesApiResponse | null = null
   const outputItems: ResponsesOutputItem[] = []
@@ -423,16 +431,21 @@ async function parseResponsesApiStreamResponse(
     if (type === 'response.completed') completedPayload = payload
   }, {
     signals: [signal],
+    userSlotSignal,
+    callerSignal: opts.signal,
     isTerminalEvent: (event) => event.type === 'response.completed',
     formatErrorMessage: appendStreamingFormatHint,
     getEventErrorMessage: getStreamEventErrorMessage,
   }).catch((error: unknown) => {
     // reader.read() 的断流或本地请求超时不应丢掉逐项最终图；主动停止和协议错误照常上报。
-    if (!outputItems.length || opts.signal?.aborted || !(error instanceof TypeError || signal.aborted)) throw error
+    if (!outputItems.length || opts.signal?.aborted || !(error instanceof TypeError || error instanceof ImageRequestOutcomeUnknownError || signal.aborted)) throw error
   })
 
   const payload = completedPayload as ResponsesApiResponse | null
-  if (!payload && !outputItems.length) throw new Error('流式接口未返回最终图片数据')
+  if (!payload && !outputItems.length) {
+    if (userSlotSignal) throw new ImageRequestOutcomeUnknownError('流式接口未返回最终图片数据')
+    throw new Error('流式接口未返回最终图片数据')
+  }
   const output = [...(payload?.output ?? [])]
   const omitted: ResponsesOutputItem[] = []
   for (const item of outputItems) {
@@ -504,10 +517,12 @@ async function callImagesApiConcurrent(opts: CallApiOptions, profile: ApiProfile
   return mergeConcurrentApiResults(results)
 }
 
-/** 提交单次 Images 生图或编辑；构图提示与原生参数分别受通道能力约束。 */
+/** 提交单次 Images 生图或编辑，本站按 Agent 批次身份进入队列并在发送前保存任务状态。 */
 async function callImagesApiSingle(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   if (!IS_SITE_MODE || profile.provider !== 'openai') return callImagesApiImmediate(opts, profile)
   return enqueueImageRequest(() => callImagesApiImmediate(opts, profile), {
+    agentBatch: opts.agentBatch,
+    beforeStart: opts.beforeStart,
     signal: opts.signal,
     isCancelled: opts.isCancelled,
     onState: (state, position) => opts.onRequestState?.({ requestIndex: 0, state, position }),
@@ -522,7 +537,7 @@ function forwardRequestAbort(controller: AbortController, signal?: AbortSignal) 
   return () => signal?.removeEventListener('abort', abort)
 }
 
-/** 获得槽位后提交 Images 请求；转发主动停止，超时不含排队。 */
+/** 获得槽位后提交 Images 请求；转发主动停止，仅为本站 Agent 批次识别用户并发拒绝。 */
 async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const { prompt: originalPrompt, params, inputImageDataUrls } = opts
   const aspectPrompt = usesImageAspectRatio(profile)
@@ -540,6 +555,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
 
   const controller = new AbortController()
   const detachAbort = forwardRequestAbort(controller, opts.signal)
+  const userSlotSignal = IS_SITE_MODE && opts.agentBatch && profile.provider === 'openai' ? controller.signal : undefined
   const timeoutId = setTimeout(() => controller.abort(createRequestTimeoutError(profile.timeout)), profile.timeout * 1000)
 
   try {
@@ -595,13 +611,13 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
         formData.append('mask', maskBlob, 'mask.png')
       }
 
-      response = await apiFetch(buildApiUrl(profile.baseUrl, paths.editPath, proxyConfig, useApiProxy), {
+      response = await readImageTransport(apiFetch(buildApiUrl(profile.baseUrl, paths.editPath, proxyConfig, useApiProxy), {
         method: 'POST',
         headers: requestHeaders,
         cache: 'no-store',
         body: formData,
         signal: controller.signal,
-      })
+      }), userSlotSignal, opts.signal)
     } else {
       const body: Record<string, unknown> = {
         model: profile.model,
@@ -624,7 +640,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
         body.partial_images = getStreamPartialImages(profile)
       }
 
-      response = await apiFetch(buildApiUrl(profile.baseUrl, paths.generationPath, proxyConfig, useApiProxy), {
+      response = await readImageTransport(apiFetch(buildApiUrl(profile.baseUrl, paths.generationPath, proxyConfig, useApiProxy), {
         method: 'POST',
         headers: {
           ...requestHeaders,
@@ -633,19 +649,19 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
         cache: 'no-store',
         body: JSON.stringify(body),
         signal: controller.signal,
-      })
+      }), userSlotSignal, opts.signal)
     }
 
     if (!response.ok) {
-      const errorMessage = await getApiErrorMessage(response)
+      const errorMessage = await getApiErrorMessage(response, userSlotSignal)
       throw new Error(maybeAppendStreamingHint(errorMessage, response.status, profile.streamImages))
     }
 
     if (profile.streamImages && isEventStreamResponse(response)) {
-      return await parseImagesApiStreamResponse(response, mime, opts.onPartialImage, controller.signal)
+      return await parseImagesApiStreamResponse(response, mime, opts.onPartialImage, controller.signal, userSlotSignal, opts.signal)
     }
 
-    return await parseImagesApiResponse(await response.json() as ImageApiResponse, mime, controller.signal)
+    return await parseImagesApiResponse(JSON.parse(await readImageTransport(response.text(), userSlotSignal, opts.signal)) as ImageApiResponse, mime, controller.signal)
   } finally {
     detachAbort()
     clearTimeout(timeoutId)
@@ -1065,17 +1081,19 @@ async function callResponsesImageApi(opts: CallApiOptions, profile: ApiProfile):
   return mergeConcurrentApiResults(results)
 }
 
-/** 提交单次 Responses 图片工具请求；受限通道只补充构图提示，原生字段使用统一能力规则。 */
+/** 提交单次 Responses 图片工具请求；本站 Agent 批次复用图片队列及发送前的持久化检查。 */
 async function callResponsesImageApiSingle(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   if (!IS_SITE_MODE || profile.provider !== 'openai') return callResponsesImageApiImmediate(opts, profile)
   return enqueueImageRequest(() => callResponsesImageApiImmediate(opts, profile), {
+    agentBatch: opts.agentBatch,
+    beforeStart: opts.beforeStart,
     signal: opts.signal,
     isCancelled: opts.isCancelled,
     onState: (state, position) => opts.onRequestState?.({ requestIndex: 0, state, position }),
   })
 }
 
-/** 提交 Responses 图片工具，保留目标比例并将超时及主动停止传至流读取器。 */
+/** 提交 Responses 图片工具，保留目标比例并传递超时或主动停止，本站批量的用户槽拒绝交回队列。 */
 async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const { prompt, params, inputImageDataUrls } = opts
   const requestPrompt = usesImageAspectRatio(profile)
@@ -1087,6 +1105,7 @@ async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: Api
   const requestHeaders = createRequestHeaders(profile)
   const controller = new AbortController()
   const detachAbort = forwardRequestAbort(controller, opts.signal)
+  const userSlotSignal = IS_SITE_MODE && opts.agentBatch && profile.provider === 'openai' ? controller.signal : undefined
   const timeoutId = setTimeout(() => controller.abort(createRequestTimeoutError(profile.timeout)), profile.timeout * 1000)
 
   try {
@@ -1111,7 +1130,7 @@ async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: Api
       body.stream = true
     }
 
-    const response = await apiFetch(buildApiUrl(profile.baseUrl, 'responses', proxyConfig, useApiProxy), {
+    const response = await readImageTransport(apiFetch(buildApiUrl(profile.baseUrl, 'responses', proxyConfig, useApiProxy), {
       method: 'POST',
       headers: {
         ...requestHeaders,
@@ -1120,18 +1139,18 @@ async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: Api
       cache: 'no-store',
       body: JSON.stringify(body),
       signal: controller.signal,
-    })
+    }), userSlotSignal, opts.signal)
 
     if (!response.ok) {
-      const errorMessage = await getApiErrorMessage(response)
+      const errorMessage = await getApiErrorMessage(response, userSlotSignal)
       throw new Error(maybeAppendStreamingHint(maybeAppendImageToolDroppedHint(errorMessage), response.status, profile.streamImages))
     }
 
     if (profile.streamImages && isEventStreamResponse(response)) {
-      return await parseResponsesApiStreamResponse(response, mime, opts, controller.signal)
+      return await parseResponsesApiStreamResponse(response, mime, opts, controller.signal, userSlotSignal)
     }
 
-    const payload = await response.json() as ResponsesApiResponse
+    const payload = JSON.parse(await readImageTransport(response.text(), userSlotSignal, opts.signal)) as ResponsesApiResponse
     const imageResults = parseResponsesImageResults(payload, mime)
     const actualParams = mergeActualParams(
       imageResults[0]?.actualParams ?? {},

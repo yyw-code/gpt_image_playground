@@ -72,4 +72,21 @@ describe('批量任务卡恢复', () => {
     expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,test')
     expect(container.querySelector('[aria-label="补齐未完成的 2 张"]')).not.toBeNull()
   })
+
+  it.each([
+    [undefined, '结果待确认'], ['queued', '未发送'], ['failed', '失败'],
+  ] as const)('中断的单图卡根据已有请求记录显示结果（%s）', async (state, label) => {
+    const container = await renderTask({
+      sourceMode: 'agent', params: { ...DEFAULT_PARAMS, n: 1 }, status: 'error', error: '请求中断',
+      imageRequests: state ? [{ state, queuedAt: 1 }] : undefined,
+    })
+    expect([...container.querySelectorAll('span')].some((span) => span.textContent === label)).toBe(true)
+  })
+
+  it('观察页恢复排队中的 Agent 单图时显示排队，避免把等待算作生成耗时', async () => {
+    const container = await renderTask({ sourceMode: 'agent', params: { ...DEFAULT_PARAMS, n: 1 },
+      imageRequests: [{ state: 'queued', queuedAt: 1 }] })
+    expect(container.textContent).toContain('排队中')
+    expect(container.textContent).not.toContain('生成中...')
+  })
 })
