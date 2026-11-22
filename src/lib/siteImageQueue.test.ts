@@ -46,6 +46,40 @@ it.each(['原生 Responses', '混合 Images', '混合 Responses'] as const)('%s 
   expect(fetchMock.mock.calls[0][1]?.body).toBe(fetchMock.mock.calls[1][1]?.body)
 })
 
+it('原生批量一张图落盘后立即让下一项进槽，网关可一直保活', async () => {
+  const cancelled = vi.fn()
+  const stream = new ReadableStream({
+    start(controller) {
+      const item = { type: 'image_generation_call', id: 'one', status: 'completed', result: 'YWJj' }
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'response.output_item.done', item })}\n\n`))
+    },
+    cancel: cancelled,
+  })
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }))
+    .mockResolvedValueOnce(response())
+  const opts = { profile: { ...profile, apiMode: 'responses' as const, streamImages: true }, params: DEFAULT_PARAMS, prompt: 'cat', referenceImageDataUrls: [] }
+  const caller = new AbortController()
+  let finish!: () => void
+  const disk = new Promise<void>((resolve) => { finish = resolve })
+  const save = vi.fn(async () => { await disk; return true })
+  const first = callBatchImageSingle({ ...opts, batchItemId: 'first', signal: caller.signal, onImageToolCompleted: save })
+  const next = callBatchImageSingle({ ...opts, batchItemId: 'next' })
+  try {
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    finish()
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(cancelled).toHaveBeenCalledOnce()
+    expect((await first).image?.toolCallId).toBe('one')
+    expect((await next).image).toBeTruthy()
+  } finally {
+    finish()
+    caller.abort()
+    await Promise.allSettled([first, next])
+  }
+})
+
 it('原生批量已交付预览时保留之后的 SSE 用户槽错误且只请求一次', async () => {
   const message = 'Concurrency limit exceeded for user, please retry later'
   const events = [
@@ -126,6 +160,39 @@ it.each(['原生', '混合'] as const)('本站%s Responses 收到完整图项后
   }
   expect(saved).toHaveBeenCalledOnce()
   expect(fetchMock).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])('混合批次逐图落盘后才能结束保持打开的 Responses 流，确认=%s', async (confirmed) => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const cancel = vi.fn()
+  const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller }, cancel })
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }))
+  const imageProfile = { ...profile, apiMode: 'responses' as const, streamImages: true }
+  let confirm!: (saved: boolean) => void
+  const commitBatchResult = vi.fn(() => new Promise<boolean>((resolve) => { confirm = resolve }))
+  const item = { type: 'image_generation_call', id: 'single', status: 'completed', result: 'YWJj' }
+  const send = (event: object) => stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+  const pending = callImageApi({ settings: normalizeSettings({ profiles: [imageProfile] }), agentBatch: true,
+    params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat', commitBatchResult })
+  try {
+    send({ type: 'response.image_generation_call.partial_image', partial_image_b64: 'YWJj' })
+    send({ type: 'response.output_item.done', item: { ...item, id: 'incomplete', status: 'incomplete' } })
+    send({ type: 'response.output_item.done', item })
+    await vi.waitFor(() => expect(commitBatchResult).toHaveBeenCalledOnce(), { timeout: 500 })
+    expect(cancel).not.toHaveBeenCalled()
+    confirm(confirmed)
+    if (!confirmed) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(cancel).not.toHaveBeenCalled()
+      send({ type: 'response.completed', response: { status: 'completed', output: [item] } })
+    }
+    expect((await pending).images).toEqual(['data:image/png;base64,YWJj'])
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(fetchMock).toHaveBeenCalledOnce()
+  } finally {
+    try { stream.close() } catch { /* 接口已经随成功落盘关闭。 */ }
+    await pending.catch(() => undefined)
+  }
 })
 
 it('原生批次只有文字项完成后断流，图片仍待确认', async () => {
@@ -230,4 +297,26 @@ it('原生 Agent 图片工具也排队，混合模式的纯文本推理仍可直
   release(response())
   await Promise.all([first, native])
   expect(fetchMock).toHaveBeenCalledTimes(3)
+})
+
+it.each(['images', 'responses'] as const)('混合 %s 仅在整包末尾返回图片时也等待任务写盘再补位', async (apiMode) => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => response())
+  const settings = normalizeSettings({ profiles: [{ ...profile, apiMode, streamImages: false }] })
+  const options = { settings, agentBatch: true, params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat' }
+  let finish!: () => void
+  const disk = new Promise<void>((resolve) => { finish = resolve })
+  const commitBatchResult = vi.fn(async () => { await disk; return true })
+  const first = callImageApi({ ...options, commitBatchResult })
+  const second = callImageApi(options)
+  try {
+    await vi.waitFor(() => expect(commitBatchResult).toHaveBeenCalledOnce(), { timeout: 500 })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    finish()
+    expect((await first).images).toHaveLength(1)
+    expect((await second).images).toHaveLength(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  } finally {
+    finish()
+    await Promise.allSettled([first, second])
+  }
 })

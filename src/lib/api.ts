@@ -11,7 +11,7 @@ import { getBase64ImageFormat, normalizeBase64Image } from './imageApiShared'
 export type { CallApiOptions, CallApiResult } from './imageApiShared'
 export { normalizeBaseUrl } from './devProxy'
 
-/** 校验连接与供应商限制，按当前通道能力过滤原生透明背景，并保留真实返回格式、张数。 */
+/** 校验连接与供应商限制，统一落盘回调和最终返回的格式、张数。 */
 export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult> {
   const profile = getActiveApiProfile(opts.settings)
   const siteError = getSiteProfileError(profile)
@@ -24,9 +24,13 @@ export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult>
   }
   const params = normalizeParamsForSettings(opts.params, opts.settings, { hasInputImages: opts.inputImageDataUrls.length > 0 })
   let delivered = false
+  const commitBatchResult = opts.commitBatchResult
   const result = await callOpenAICompatibleImageApi({
     ...opts,
     params,
+    commitBatchResult: opts.agentBatch && params.n === 1 && profile.provider === 'openai' && commitBatchResult
+      ? (result) => commitBatchResult(normalizeFinalImageResult(result))
+      : undefined,
     onImageResult: opts.onImageResult ? async (event) => {
       delivered = true
       await opts.onImageResult?.({ ...event, result: profile.provider === 'openai' ? normalizeFinalImageResult(event.result) : event.result })

@@ -6628,6 +6628,51 @@ describe('agent built-in image tool failure', () => {
     expect(useStore.getState().tasks.find((item) => item.agentBatchItemId === 'slow')?.error).toBe('已停止生成。')
   })
 
+  it.each(['完成写入', '写入失败', '删除卡片'])('Agent 单图批次等到任务引用持久化才确认成功（%s）', async (scenario) => {
+    const saved = deferred<void>()
+    const finish = deferred<void>()
+    const put = vi.mocked(putDbTask).getMockImplementation()!
+    let confirmed: boolean | void = false
+    vi.mocked(callAgentResponsesApi).mockResolvedValueOnce({
+      text: '', images: [], outputItems: [{ type: 'function_call', name: 'generate_image_batch', call_id: 'durable',
+        arguments: JSON.stringify({ images: [{ id: 'one', prompt: '画一张' }] }) }],
+    }).mockResolvedValue({ text: '完成', images: [], outputItems: [] })
+    vi.mocked(callBatchImageSingle).mockImplementationOnce(async (opts) => {
+      const image = { dataUrl: 'data:image/png;base64,YQ==' }
+      vi.mocked(putDbTask).mockImplementationOnce(async (row) => {
+        if (scenario !== '写入失败') await put(row)
+        saved.resolve()
+        await finish.promise
+        if (scenario === '写入失败') throw new Error('QuotaExceededError')
+        return row.id
+      })
+      confirmed = await opts.onImageToolCompleted?.(image)
+      return { batchItemId: 'one', image, error: null }
+    })
+    try {
+      await submitAgentMessage()
+      await saved.promise
+      expect(confirmed).toBe(false)
+      expect(useStore.getState().tasks[0].status).toBe('running')
+      if (scenario === '删除卡片') await removeMultipleTasks([useStore.getState().tasks[0].id])
+      finish.resolve()
+      await vi.waitFor(() => expect(useStore.getState().agentConversations[0].rounds[0].status).not.toBe('running'))
+      expect(confirmed).toBe(scenario === '完成写入')
+      const tasks = await getAllTasks()
+      if (scenario === '删除卡片') {
+        expect(tasks).toEqual([])
+        expect(await getAllImageIds()).toEqual([])
+      } else if (scenario === '写入失败') {
+        expect(tasks[0].status).toBe('error')
+        expect(tasks[0].error).toContain('本地任务记录保存失败')
+      } else {
+        expect(tasks[0].status).toBe('done')
+        expect(tasks[0].outputImages).toHaveLength(1)
+      }
+      expect(callBatchImageSingle).toHaveBeenCalledTimes(1)
+    } finally { finish.resolve() }
+  })
+
   it('整轮图片失败时保留接口原因，不会自动再次生图', async () => {
     vi.mocked(callAgentResponsesApi).mockResolvedValueOnce({
       text: '', images: [], outputItems: [{

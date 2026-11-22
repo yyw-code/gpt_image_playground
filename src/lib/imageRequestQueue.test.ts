@@ -73,22 +73,110 @@ it('GPT 与 Grok 分别共享十个前端槽位', async () => {
   }
 })
 
-it('两个 Agent 会话共用两张图片的额度，画廊可同时使用剩余八个槽', async () => {
+it('未知账号时 Agent 可以占用全部十槽，画廊仍与它共享页面总额度', async () => {
   let release!: () => void
   const gate = new Promise<void>((resolve) => { release = resolve })
   const started = vi.fn(async () => gate)
   const gallery = vi.fn(async () => gate)
-  const batches = Array.from({ length: 8 }, () => enqueueImageRequest(started, { agentBatch: true }))
-  const ordinary = Array.from({ length: 9 }, () => enqueueImageRequest(gallery))
+  const batches = Array.from({ length: 12 }, () => enqueueImageRequest(started, { agentBatch: true }))
+  const ordinary = enqueueImageRequest(gallery)
   try {
-    expect(started).toHaveBeenCalledTimes(2)
-    expect(gallery).toHaveBeenCalledTimes(8)
+    expect(started).toHaveBeenCalledTimes(10)
+    expect(gallery).not.toHaveBeenCalled()
   } finally {
     release()
-    await Promise.all([...batches, ...ordinary])
+    await Promise.all([...batches, ordinary])
   }
-  expect(started).toHaveBeenCalledTimes(8)
-  expect(gallery).toHaveBeenCalledTimes(9)
+  expect(started).toHaveBeenCalledTimes(12)
+  expect(gallery).toHaveBeenCalledOnce()
+})
+
+it('同一账号两批共享一个快照并扣除外部占用，归属未知与其他账号独立调度', async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const worker = vi.fn(async () => gate)
+  const read = vi.fn(async () => ({ maxConcurrency: 5, currentConcurrency: 3 }))
+  const first = { scope: 'user-a', read }
+  const second = { scope: 'user-a', read: vi.fn(() => read()) }
+  const requests = Array.from({ length: 6 }, (_, i) => enqueueImageRequest(worker, { accountQuota: i % 2 ? second : first, agentBatch: true }))
+  try {
+    await vi.waitFor(() => expect(worker).toHaveBeenCalledTimes(2))
+    expect(read).toHaveBeenCalledOnce()
+    expect(second.read).not.toHaveBeenCalled()
+    await expect(enqueueImageRequest(async () => 'other', { agentBatch: true, accountQuota: { ...first, scope: 'user-b' } })).resolves.toBe('other')
+    await expect(enqueueImageRequest(async () => 'unknown', { agentBatch: true })).resolves.toBe('unknown')
+  } finally {
+    release()
+    await Promise.all(requests)
+  }
+})
+
+it('满额时合并轮询，无空槽不发送；新快照有余量后立即调度', async () => {
+  vi.useFakeTimers()
+  const read = vi.fn<() => Promise<{ maxConcurrency: number; currentConcurrency: number }>>()
+    .mockResolvedValueOnce({ maxConcurrency: 3, currentConcurrency: 3 })
+    .mockResolvedValue({ maxConcurrency: 3, currentConcurrency: 1 })
+  const worker = vi.fn(async () => 'ok')
+  const options = { agentBatch: true, accountQuota: { scope: 'full', read } }
+  try {
+    const jobs = Array.from({ length: 4 }, () => enqueueImageRequest(worker, options))
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(worker).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await Promise.all(jobs)
+    expect(worker).toHaveBeenCalledTimes(4)
+    expect(read).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it.each(['超时', '网络异常', '账号或权限变化'])('满额后刷新遇到%s时释放过期占用，仍遵守本账号上次确认的五槽上限', async (cause) => {
+  vi.useFakeTimers()
+  const read = vi.fn<() => Promise<{ maxConcurrency: number; currentConcurrency: number } | null>>()
+    .mockResolvedValueOnce({ maxConcurrency: 5, currentConcurrency: 5 })
+    .mockImplementation(async () => {
+      if (cause === '超时') return new Promise(() => {})
+      if (cause === '网络异常') throw new Error('离线')
+      return null
+    })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const worker = vi.fn(() => gate)
+  const options = { agentBatch: true, accountQuota: { scope: 'stale', read } }
+  const jobs = Array.from({ length: 10 }, () => enqueueImageRequest(worker, options))
+  try {
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(worker).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(3001)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(worker).toHaveBeenCalledTimes(5)
+  } finally {
+    release()
+    await Promise.all(jobs)
+    vi.useRealTimers()
+  }
+  expect(worker).toHaveBeenCalledTimes(10)
+})
+
+it('满额轮询中取消最后一个等待项会终止查询，不发图也不再轮询', async () => {
+  vi.useFakeTimers()
+  const read = vi.fn((_signal: AbortSignal) => new Promise<null>(() => {}))
+  const controller = new AbortController()
+  const worker = vi.fn(async () => 'unreachable')
+  try {
+    const job = enqueueImageRequest(worker, { agentBatch: true, accountQuota: { scope: 'closed', read }, signal: controller.signal }).catch((error) => error)
+    await vi.advanceTimersByTimeAsync(0)
+    controller.abort()
+    expect((await job).name).toBe('AbortError')
+    expect(read.mock.calls[0][0].aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(read).toHaveBeenCalledOnce()
+    expect(worker).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('用户槽拒绝后显示排队并释放槽位，按 Retry-After 重试，原位置只交付一个结果', async () => {
@@ -110,6 +198,51 @@ it('用户槽拒绝后显示排队并释放槽位，按 Retry-After 重试，原
     expect(worker).toHaveBeenCalledTimes(2)
   } finally {
     vi.useRealTimers()
+  }
+})
+
+it('同批拒绝只收紧一次，退避后按成功次数逐个恢复并发', async () => {
+  vi.useFakeTimers()
+  let finishAll!: () => void
+  const finished = new Promise<void>((resolve) => { finishAll = resolve })
+  const attempts: { done: () => void; fail: () => void }[] = []
+  const worker = () => Promise.race([finished, new Promise<void>((resolve, reject) => {
+    attempts.push({ done: resolve, fail: () => reject(new SiteUserConcurrencyError('网关拒收')) })
+  })])
+  const jobs = Array.from({ length: 30 }, () => enqueueImageRequest(worker, { agentBatch: true }))
+  try {
+    expect(attempts).toHaveLength(10)
+    attempts[0].fail()
+    attempts[1].fail()
+    attempts.slice(2, 10).forEach((attempt) => attempt.done())
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(attempts).toHaveLength(10)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(attempts).toHaveLength(15)
+    attempts.slice(10, 15).forEach((attempt) => attempt.done())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(attempts).toHaveLength(21)
+  } finally {
+    finishAll()
+    await Promise.all(jobs)
+    vi.useRealTimers()
+  }
+})
+
+it('账号额度高于十个槽时先扣除外部占用，再执行页面的十槽限制', async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const worker = vi.fn(async () => gate)
+  const options = {
+    agentBatch: true,
+    accountQuota: { scope: 'large', read: async () => ({ maxConcurrency: 20, currentConcurrency: 15 }) },
+  }
+  const jobs = Array.from({ length: 12 }, () => enqueueImageRequest(worker, options))
+  try {
+    await vi.waitFor(() => expect(worker).toHaveBeenCalledTimes(5))
+  } finally {
+    release()
+    await Promise.all(jobs)
   }
 })
 

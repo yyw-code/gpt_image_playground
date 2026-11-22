@@ -1,6 +1,7 @@
 import type { AppSettings, ResponsesOutputItem, TaskParams } from '../types'
 import { blobToDataUrl } from './dataUrl'
 import { apiFetch, isTauri } from './platform'
+import type { ImageQueueQuota } from './imageRequestQueue'
 import { checkSiteUserSlot, SiteUserConcurrencyError } from './siteUserConcurrency'
 
 export const MIME_MAP: Record<string, string> = {
@@ -20,6 +21,8 @@ export interface CallApiOptions {
   nativeTransparentBackground?: boolean
   /** 本站 Agent 批量工具的单图任务，加入对应的并发与退避调度。 */
   agentBatch?: boolean
+  /** 此批次经过密钥归属核对的账号容量；仅本站 Agent 批次读取。 */
+  accountQuota?: ImageQueueQuota
   /** Agent 队列取得槽位后、开始发送前，等待本次尝试写入本地历史。 */
   beforeStart?: () => Promise<void>
   /** 输入图片的 data URL 列表 */
@@ -34,6 +37,8 @@ export interface CallApiOptions {
   onRequestState?: (event: { requestIndex: number; state: 'queued' | 'running' | 'finished'; position: number }) => void
   /** Responses 已收到完整图项，停止任务层兜底计时，仍由请求层处理整条流的结束与失败。 */
   onImageItemCompleted?: () => void
+  /** Agent 单图批次确认最终图片及任务记录均已落盘，返回 true 才提前结束该张的响应流。 */
+  commitBatchResult?: (result: CallApiResult) => Promise<boolean>
   /** 最终单图结果到达即通知；回调完成表示已保存，不包含流式预览。 */
   onImageResult?: (event: { requestIndex: number; result: CallApiResult }) => Promise<void>
   onFalRequestEnqueued?: (request: { requestId: string; endpoint: string }) => void

@@ -8,7 +8,7 @@ import { normalizeResponsesOutputItems } from './responsesOutputState'
 import { isEventStreamResponse, readJsonServerSentEvents, throwIfAborted } from './serverSentEvents'
 import { appendImageAspectRatioPrompt, getImageAspectRatioInstruction, getRequestedImageAspectRatio } from './size'
 import { IS_SITE_MODE } from './siteMode'
-import { enqueueImageRequest } from './imageRequestQueue'
+import { enqueueImageRequest, type ImageQueueQuota } from './imageRequestQueue'
 import { SiteUserConcurrencyError } from './siteUserConcurrency'
 
 export interface AgentApiResultImage {
@@ -464,7 +464,7 @@ function getStreamResponsePayload(event: Record<string, unknown>): ResponsesApiR
   return null
 }
 
-/** 按 SSE 接收图片、文本并触发对应回调；单图可用批次项 ID 发布预览，仅在首个事件为用户槽拒绝时允许重新排队。 */
+/** 按 SSE 交付输出；单图批次确认最终图片写入后可结束本请求，普通会话仍接收到整体终态。 */
 async function parseAgentStreamResponse(
   response: Response,
   mime: string,
@@ -474,7 +474,10 @@ async function parseAgentStreamResponse(
     'onTextDelta' | 'onOutputItems' | 'onImageToolStarted' | 'onImagePartialImage' | 'onImageToolCompleted' | 'onImageToolFailed'>,
   fallbackImageToolCallId?: string,
   userSlotSignal?: AbortSignal,
+  commitBatchImage?: (image: AgentApiResultImage) => Promise<boolean>,
 ): Promise<AgentApiResult> {
+  let savedBatchImage: AgentApiResultImage | undefined
+  let committingBatchImage = false
   let completedPayload: ResponsesApiResponse | null = null
   let responseId: string | undefined
   let streamError: string | undefined
@@ -594,7 +597,13 @@ async function parseAgentStreamResponse(
         await callbacks.onImageToolFailed?.(imageFailure)
       } else {
         const image = item ? extractImageFromOutputItem(item, mime) : null
-        if (image) await callbacks.onImageToolCompleted?.(image)
+        if (image && commitBatchImage && (!item?.status || item.status === 'completed')) {
+          committingBatchImage = true
+          if (await commitBatchImage(image)) savedBatchImage = image
+          committingBatchImage = false
+        } else if (image) {
+          await callbacks.onImageToolCompleted?.(image)
+        }
       }
       if (item) finishedItems.add(item)
       return
@@ -613,8 +622,7 @@ async function parseAgentStreamResponse(
     signals: [signal, callerSignal],
     userSlotSignal,
     callerSignal,
-    // 只有 Responses 整体终态能结束读取；单个工具或输出项完成后仍可能继续到图。
-    isTerminalEvent: (event) => event.type === 'response.completed' || (isRecordValue(event.response) && event.response.status === 'completed'),
+    isTerminalEvent: (event) => Boolean(savedBatchImage) || event.type === 'response.completed' || (isRecordValue(event.response) && event.response.status === 'completed'),
     formatErrorMessage: appendStreamingFormatHint,
     getEventErrorMessage: (event) => {
       const error = getStreamEventErrorMessage(event)
@@ -631,6 +639,8 @@ async function parseAgentStreamResponse(
       return error
     },
   }).catch((err: unknown) => {
+    // 本地写入失败必须原样返回，即使前面已经收过其他完成事件。
+    if (committingBatchImage) throw err
     if (streamError) return
     // 文本等工具项结束，并不能确认同一请求里的图片是否已经生成。
     if (err instanceof ImageRequestOutcomeUnknownError && ![...finishedItems].some((item) =>
@@ -641,6 +651,7 @@ async function parseAgentStreamResponse(
   })
 
   throwIfAborted(callerSignal)
+  if (savedBatchImage) return { responseId, text: '', images: [savedBatchImage], outputItems: [] }
   if (!streamError) throwIfAborted(signal)
   // 部分兼容接口只发送逐项 done；开始快照和未完成的工具不能作为完整响应。
   if (!completedPayload && (!outputItems.length || outputItems.some((item) => !finishedItems.has(item)))) {
@@ -816,12 +827,12 @@ export interface BatchImageCallResult {
 export async function callBatchImageSingle(opts: Parameters<typeof callBatchImageSingleImmediate>[0]): Promise<BatchImageCallResult> {
   if (!IS_SITE_MODE || opts.profile.provider !== 'openai') return callBatchImageSingleImmediate(opts)
   return enqueueImageRequest(() => callBatchImageSingleImmediate(opts), {
-    agentBatch: true, beforeStart: opts.beforeStart, signal: opts.signal,
-    isCancelled: opts.isCancelled, onState: opts.onRequestState,
+    agentBatch: true, accountQuota: opts.accountQuota, beforeStart: opts.beforeStart, signal: opts.signal,
+    isCancelled: opts.isCancelled, onState: opts.onRequestState, isSuccessful: (result) => Boolean(result.image),
   })
 }
 
-/** 获得槽位后发送单图请求并交付完整图片；明确的本站用户槽拒绝向队列抛出，其他失败保留在单图结果中。 */
+/** 向一个批次槽提交一次生图；已保存成图可结束读取，旧式通知回调继续接收整条响应。 */
 async function callBatchImageSingleImmediate(opts: {
   profile: ApiProfile
   params: TaskParams
@@ -833,15 +844,33 @@ async function callBatchImageSingleImmediate(opts: {
   allowPromptRewrite?: boolean
   signal?: AbortSignal
   isCancelled?: () => boolean
+  /** 当前批次已验证的站点账号容量读取入口。 */
+  accountQuota?: ImageQueueQuota
   /** 每次真正发送前持久化该图片的运行状态，失败时终止本次提交。 */
   beforeStart?: () => Promise<void>
   onRequestState?: (state: 'queued' | 'running' | 'finished', position: number) => void
   onImageToolStarted?: () => void | Promise<void>
   onPartialImage?: (event: { image: string; partialImageIndex?: number }) => void | Promise<void>
-  onImageToolCompleted?: (image: AgentApiResultImage) => void | Promise<void>
+  /** true 确认成图及任务引用已落盘，false 表示拒绝，void 兼容旧的通知回调。 */
+  onImageToolCompleted?: (image: AgentApiResultImage) => boolean | void | Promise<boolean | void>
 }): Promise<BatchImageCallResult> {
   const { profile, params, batchItemId, prompt, referenceImageDataUrls, referenceIds, allowPromptRewrite, signal, onImageToolStarted, onPartialImage, onImageToolCompleted } = opts
   let completedImage: AgentApiResultImage | null = null
+  let imageSaveError: string | undefined
+  /** 每个批次项最多交付一次成图；记录调用方是否确认了持久化。 */
+  const commitImage = async (image: AgentApiResultImage) => {
+    if (completedImage) return false
+    try {
+      const saved = await onImageToolCompleted?.(image)
+      if (saved === false) throw new Error('图片任务已取消或删除，未保存结果')
+      completedImage = image
+      return saved === true
+    } catch (err) {
+      // 图片已送达；本地写盘错误不能被并发重排或同时到达的网络超时覆盖。
+      imageSaveError = err instanceof Error ? err.message : String(err)
+      throw err
+    }
+  }
   const siteError = getSiteProfileError(profile)
   if (siteError) throw new Error(siteError)
   const mime = MIME_MAP[params.output_format] || 'image/png'
@@ -910,14 +939,9 @@ async function callBatchImageSingleImmediate(opts: {
       await onImageToolStarted?.()
       const result = await parseAgentStreamResponse(response, mime, controller.signal, signal, {
         onImagePartialImage: onPartialImage,
-        onImageToolCompleted: async (image) => {
-          if (completedImage) return
-          await onImageToolCompleted?.(image)
-          completedImage = image
-        },
-      }, batchItemId, userSlotSignal)
+      }, batchItemId, userSlotSignal, commitImage)
       const image = completedImage ?? result.images[0] ?? null
-      if (image && !completedImage) await onImageToolCompleted?.(image)
+      if (image && !completedImage) await commitImage(image)
       return {
         batchItemId,
         image,
@@ -930,7 +954,7 @@ async function callBatchImageSingleImmediate(opts: {
     if (!payload) throw new Error('图像接口返回格式无效')
     const result = buildAgentResult(payload, mime)
     const image = result.images[0] ?? null
-    if (image) await onImageToolCompleted?.(image)
+    if (image) await commitImage(image)
     return {
       batchItemId,
       image,
@@ -941,6 +965,7 @@ async function callBatchImageSingleImmediate(opts: {
     if (signal?.aborted) {
       return { batchItemId, image: null, error: '请求已取消' }
     }
+    if (imageSaveError !== undefined) return { batchItemId, image: null, error: imageSaveError }
     // 单图结果已收到且已交给调用方后，后续流错误不会使该图失效。
     if (completedImage) return { batchItemId, image: completedImage, error: null }
     if (controller.signal.aborted) {

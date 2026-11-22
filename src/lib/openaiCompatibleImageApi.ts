@@ -193,6 +193,13 @@ function createResponsesInput(prompt: string, inputImageDataUrls: string[], allo
   ]
 }
 
+/** 只取完整成图；兼容省略工具状态的最终输出，明确失败或未完成的图项不能当作原图。 */
+function getCompletedResponsesImageBase64(item?: ResponsesOutputItem) {
+  if (item?.type !== 'image_generation_call' || (item.status && item.status !== 'completed')) return
+  return getResponsesImageResultBase64(item.result)
+}
+
+/** 从最终快照提取成图、回显参数与修改后的提示词；无成图时保留已有诊断。 */
 function parseResponsesImageResults(payload: ResponsesApiResponse, fallbackMime: string): Array<{
   image: string
   actualParams?: Partial<TaskParams>
@@ -208,9 +215,7 @@ function parseResponsesImageResults(payload: ResponsesApiResponse, fallbackMime:
   const results: Array<{ image: string; actualParams?: Partial<TaskParams>; revisedPrompt?: string }> = []
 
   for (const item of output) {
-    if (item?.type !== 'image_generation_call') continue
-
-    const b64 = getResponsesImageResultBase64(item.result)
+    const b64 = getCompletedResponsesImageBase64(item)
     if (b64) {
       results.push({
         image: normalizeBase64Image(b64, fallbackMime),
@@ -391,18 +396,22 @@ function getResponsesStreamPayload(event: Record<string, unknown>): ResponsesApi
   return null
 }
 
-/** 合并逐项最终图与整条响应，断流时保留已收到图片；批量参数仅允许识别首次用户槽拒绝。 */
+/** 合并先后交付的已完成图，整轮失败仍保留其独立成图；单图批次确认持久化后即可释放连接。 */
 async function parseResponsesApiStreamResponse(
   response: Response,
   mime: string,
-  opts: Pick<CallApiOptions, 'onPartialImage' | 'onImageItemCompleted' | 'signal'>,
+  opts: Pick<CallApiOptions, 'onPartialImage' | 'onImageItemCompleted' | 'commitBatchResult' | 'signal'>,
   signal: AbortSignal,
   userSlotSignal?: AbortSignal,
 ): Promise<CallApiResult> {
   let completedPayload: ResponsesApiResponse | null = null
   const outputItems: ResponsesOutputItem[] = []
+  const pendingItems = new Map<number, ResponsesOutputItem>()
+  let savedResult: CallApiResult | undefined
+  let failedWithImages = false
+  let committing = false
 
-  await readJsonServerSentEvents(response, (event) => {
+  await readJsonServerSentEvents(response, async (event) => {
     const type = getStringValue(event, 'type')
     if (type === 'response.image_generation_call.partial_image') {
       const b64 = getStringValue(event, 'partial_image_b64')
@@ -420,10 +429,27 @@ async function parseResponsesApiStreamResponse(
 
     if (type === 'response.output_item.done') {
       for (const item of payload.output ?? []) {
-        if (item.type !== 'image_generation_call' || !getResponsesImageResultBase64(item.result)) continue
+        if (!getCompletedResponsesImageBase64(item)) {
+          // 个别兼容网关的 done 仍写 generating，需等该输出位的终态明确完成才能取图。
+          const index = getNumberValue(event, 'output_index')
+          if (index !== undefined && item?.type === 'image_generation_call' &&
+              (item.status === 'generating' || item.status === 'in_progress') && getResponsesImageResultBase64(item.result)) {
+            pendingItems.set(index, item)
+          }
+          continue
+        }
         if (item.id && outputItems.some((existing) => existing.id === item.id)) continue
         outputItems.push(item)
         opts.onImageItemCompleted?.()
+        if (opts.commitBatchResult) {
+          const [result] = parseResponsesImageResults({ output: [item] }, mime)
+          committing = true
+          const actualParams = mergeActualParams(result.actualParams ?? {})
+          const single = { images: [result.image], actualParams, actualParamsList: [actualParams], revisedPrompts: [result.revisedPrompt] }
+          if (await opts.commitBatchResult(single)) savedResult = single
+          committing = false
+          if (savedResult) return
+        }
       }
       return
     }
@@ -433,26 +459,42 @@ async function parseResponsesApiStreamResponse(
     signals: [signal],
     userSlotSignal,
     callerSignal: opts.signal,
-    isTerminalEvent: (event) => event.type === 'response.completed',
+    isTerminalEvent: (event) => Boolean(savedResult) || failedWithImages || event.type === 'response.completed',
     formatErrorMessage: appendStreamingFormatHint,
-    getEventErrorMessage: getStreamEventErrorMessage,
+    getEventErrorMessage: (event) => {
+      const message = getStreamEventErrorMessage(event)
+      if (!message || !['error', 'response.failed', 'response.incomplete'].includes(String(event.type))) return message
+      const snapshot = getResponsesStreamPayload(event)
+      if (!outputItems.length && !(Array.isArray(snapshot?.output) && snapshot.output.some(getCompletedResponsesImageBase64))) return message
+      completedPayload = snapshot
+      failedWithImages = true
+      return null
+    },
   }).catch((error: unknown) => {
     // reader.read() 的断流或本地请求超时不应丢掉逐项最终图；主动停止和协议错误照常上报。
-    if (!outputItems.length || opts.signal?.aborted || !(error instanceof TypeError || error instanceof ImageRequestOutcomeUnknownError || signal.aborted)) throw error
+    if (committing || !outputItems.length || opts.signal?.aborted || !(error instanceof TypeError || error instanceof ImageRequestOutcomeUnknownError || signal.aborted)) throw error
   })
 
+  if (savedResult) return savedResult
   const payload = completedPayload as ResponsesApiResponse | null
   if (!payload && !outputItems.length) {
     if (userSlotSignal) throw new ImageRequestOutcomeUnknownError('流式接口未返回最终图片数据')
     throw new Error('流式接口未返回最终图片数据')
   }
-  const output = [...(payload?.output ?? [])]
+  const output = (Array.isArray(payload?.output) ? payload.output : []).map((item, index) => {
+    const prior = pendingItems.get(index)
+    if (item?.type === 'image_generation_call' && item.status === 'completed' && !getResponsesImageResultBase64(item.result) &&
+        prior && (!item.id || !prior.id || item.id === prior.id)) {
+      return { ...prior, ...item, result: prior.result }
+    }
+    return item
+  })
   const omitted: ResponsesOutputItem[] = []
   for (const item of outputItems) {
-    const index = output.findIndex((candidate) => candidate.type === item.type && (item.id && candidate.id
+    const index = output.findIndex((candidate) => candidate?.type === item.type && (item.id && candidate.id
       ? candidate.id === item.id : getResponsesImageResultBase64(candidate.result) === getResponsesImageResultBase64(item.result)))
     if (index < 0) omitted.push(item)
-    else if (!getResponsesImageResultBase64(output[index].result)) output[index] = item
+    else if (!getCompletedResponsesImageBase64(output[index])) output[index] = item
   }
   const imageResults = parseResponsesImageResults({ ...payload, output: [...omitted, ...output] }, mime)
   const actualParams = mergeActualParams(imageResults[0]?.actualParams ?? {})
@@ -488,7 +530,7 @@ async function callImagesApi(opts: CallApiOptions, profile: ApiProfile): Promise
     return callImagesApiConcurrent(opts, profile, n)
   }
 
-  return callImagesApiSingle(opts, profile)
+  return callOpenAIImageSingle(opts, profile)
 }
 
 /** 拆分目标张数，本站请求由共享队列执行；保留每个输出位置的错误。 */
@@ -502,7 +544,7 @@ async function callImagesApiConcurrent(opts: CallApiOptions, profile: ApiProfile
     },
   }
   const results = await Promise.allSettled(
-    Array.from({ length: n }).map((_, requestIndex) => callImagesApiSingle({
+    Array.from({ length: n }).map((_, requestIndex) => callOpenAIImageSingle({
       ...singleOpts,
       onRequestState: (event) => opts.onRequestState?.({ ...event, requestIndex }),
       onPartialImage: opts.onPartialImage
@@ -517,11 +559,28 @@ async function callImagesApiConcurrent(opts: CallApiOptions, profile: ApiProfile
   return mergeConcurrentApiResults(results)
 }
 
-/** 提交单次 Images 生图或编辑，本站按 Agent 批次身份进入队列并在发送前保存任务状态。 */
-async function callImagesApiSingle(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
-  if (!IS_SITE_MODE || profile.provider !== 'openai') return callImagesApiImmediate(opts, profile)
-  return enqueueImageRequest(() => callImagesApiImmediate(opts, profile), {
+/** 调度一次 Images 或 Responses 生图；批次项在槽内等待最终图写盘，兼容流式和整包返回。 */
+async function callOpenAIImageSingle(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
+  const request = profile.apiMode === 'responses' ? callResponsesImageApiImmediate : callImagesApiImmediate
+  const commit = opts.commitBatchResult
+  /** 逐项流已向调用方交付的图片无需在收到最终响应后重复写入。 */
+  const run = async () => {
+    if (!commit) return request(opts, profile)
+    let delivered = false
+    const result = await request({
+      ...opts,
+      commitBatchResult: (image) => {
+        delivered = true
+        return commit(image)
+      },
+    }, profile)
+    if (!delivered && result.images.length) await commit(result)
+    return result
+  }
+  if (!IS_SITE_MODE || profile.provider !== 'openai') return run()
+  return enqueueImageRequest(run, {
     agentBatch: opts.agentBatch,
+    accountQuota: opts.accountQuota,
     beforeStart: opts.beforeStart,
     signal: opts.signal,
     isCancelled: opts.isCancelled,
@@ -1063,10 +1122,10 @@ async function callCustomHttpImageApiConcurrent(
 async function callResponsesImageApi(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const n = opts.params.n > 0 ? opts.params.n : 1
   if (n === 1) {
-    return callResponsesImageApiSingle(opts, profile)
+    return callOpenAIImageSingle(opts, profile)
   }
 
-  const promises = Array.from({ length: n }).map((_, requestIndex) => callResponsesImageApiSingle({
+  const promises = Array.from({ length: n }).map((_, requestIndex) => callOpenAIImageSingle({
     ...opts,
     params: { ...opts.params, n: 1 },
     onRequestState: (event) => opts.onRequestState?.({ ...event, requestIndex }),
@@ -1079,18 +1138,6 @@ async function callResponsesImageApi(opts: CallApiOptions, profile: ApiProfile):
   }))
   const results = await Promise.allSettled(promises)
   return mergeConcurrentApiResults(results)
-}
-
-/** 提交单次 Responses 图片工具请求；本站 Agent 批次复用图片队列及发送前的持久化检查。 */
-async function callResponsesImageApiSingle(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
-  if (!IS_SITE_MODE || profile.provider !== 'openai') return callResponsesImageApiImmediate(opts, profile)
-  return enqueueImageRequest(() => callResponsesImageApiImmediate(opts, profile), {
-    agentBatch: opts.agentBatch,
-    beforeStart: opts.beforeStart,
-    signal: opts.signal,
-    isCancelled: opts.isCancelled,
-    onState: (state, position) => opts.onRequestState?.({ requestIndex: 0, state, position }),
-  })
 }
 
 /** 提交 Responses 图片工具，保留目标比例并传递超时或主动停止，本站批量的用户槽拒绝交回队列。 */

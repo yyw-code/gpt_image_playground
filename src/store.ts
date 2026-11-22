@@ -57,13 +57,15 @@ import {
   storeImage,
   storeImageWithSize,
 } from './lib/db'
-import { callImageApi } from './lib/api'
+import { callImageApi, type CallApiResult } from './lib/api'
 import { callAgentConversationTitleApi, callAgentResponsesApi, callBatchImageSingle, parseBatchImageCallArguments, type AgentApiResultImage } from './lib/agentApi'
 import { buildAgentApiInput, buildAgentContinuationInput } from './lib/agentInputBuilder'
 import { collectAgentRoundOutputImageSlots, extractAgentReferenceIds, getAgentCurrentReferenceId, getAgentGeneratedImageReferenceId, replaceAgentPromptImageReferencesForApi } from './lib/agentImageReferences'
 import { showBrowserNotification } from './lib/browserNotification'
 import { IMAGE_FETCH_CORS_HINT, ImageRequestOutcomeUnknownError } from './lib/imageApiShared'
 import { getImageOutputIssues, getImageParameterMode, usesImageAspectRatio } from './lib/imageModels'
+import { prepareSiteImageQuota } from './lib/siteImageQuota'
+import type { ImageQueueQuota } from './lib/imageRequestQueue'
 import { getFalErrorMessage, getFalQueuedImageResult } from './lib/falAiImageApi'
 import { getCustomQueuedImageResult } from './lib/openaiCompatibleImageApi'
 import { validateMaskMatchesImage } from './lib/canvasImage'
@@ -3034,36 +3036,66 @@ async function executeAgentRound(
       return task.id
     }
 
-    /** 验证并保存最终图片，记录原图实测尺寸；取消或删除任务时清理孤立结果。 */
+    /** 验证原图并等待任务引用写入，再发布完成状态；删除时清理孤图，存储失败保留可恢复的原图。 */
     const completeAgentImageTask = async (image: AgentApiResultImage, rawResponsePayload?: string) => {
       const toolCallId = image.toolCallId ?? genId()
       const taskId = await ensureStreamingAgentTask(toolCallId)
       const latestTask = useStore.getState().tasks.find((task) => task.id === taskId)
       if (latestTask?.status === 'done' && latestTask.outputImages.length > 0) return { taskId, committed: true }
+      if (latestTask?.status !== 'running') return { taskId, committed: false }
 
       const stored = await storeImageWithSize(image.dataUrl, 'generated', true)
       cacheImage(stored.id, image.dataUrl)
       const size = await readImageDimensions(image.dataUrl, stored)
-      const latestBeforeUpdate = useStore.getState().tasks.find((task) => task.id === taskId)
-      if (!latestBeforeUpdate || controller.signal.aborted) {
-        await deleteUnreferencedImageIds([stored.id])
-        if (controller.signal.aborted) throw createAgentAbortError()
-        return { taskId, committed: false }
-      }
       const actualParams = deriveAgentImageActualParams(image.actualParams, size)
-      updateTaskInStore(taskId, {
-        prompt: image.revisedPrompt ?? latestBeforeUpdate.prompt,
+      const imagePatch = {
         outputImages: [stored.id],
         actualParams,
         actualParamsByImage: { [stored.id]: actualParams },
         revisedPromptByImage: image.revisedPrompt ? { [stored.id]: image.revisedPrompt } : undefined,
         rawResponsePayload,
-        ...createTaskDonePatch(latestBeforeUpdate, Date.now()),
-        ...(latestBeforeUpdate.imageRequests?.[0] ? { imageRequests: [{ ...latestBeforeUpdate.imageRequests[0], state: 'saved', savedAt: Date.now() }] } : {}),
         agentToolAction: image.action,
-      })
-      useStore.getState().setTaskStreamPreview(taskId)
-      return { taskId, committed: true }
+      }
+      let current = useStore.getState().tasks.find((task) => task.id === taskId)
+      while (current?.status === 'running' && !controller.signal.aborted) {
+        const now = Date.now()
+        const slot = current.imageRequests?.[0]
+        const done: TaskRecord = {
+          ...current, ...imagePatch, ...createTaskDonePatch(current, now),
+          prompt: image.revisedPrompt ?? current.prompt,
+          ...(slot ? { imageRequests: [{ ...slot, state: 'saved', savedAt: now }] } : {}),
+        }
+        try {
+          await putTask(done)
+        } catch {
+          const error = '图片已返回，但本地任务记录保存失败；请检查存储空间，勿直接重新生成以免重复计费'
+          const latest = useStore.getState().tasks.find((task) => task.id === taskId)
+          if (latest?.status === 'running' && !controller.signal.aborted) {
+            // 仍让用户能从卡片取回完整原图；保存故障不触发新的生成请求。
+            await updateTaskInStore(taskId, { ...imagePatch, ...createTaskErrorPatch(latest, error, now),
+              ...(slot ? { imageRequests: [{ ...slot, state: 'unknown' }] } : {}),
+            }).catch(() => {})
+            throw new Error(error)
+          }
+          current = latest
+          break
+        }
+        const state = useStore.getState()
+        const latest = state.tasks.find((task) => task.id === taskId)
+        // 写盘期间的收藏、预览等变更需合入最终任务；删除或停止后不得复活。
+        if (latest !== current || controller.signal.aborted) {
+          current = latest
+          continue
+        }
+        const tasks = state.tasks.map((task) => task.id === taskId ? done : task)
+        state.setTasks(tasks)
+        maybeOpenSupportPrompt(state.tasks, tasks, taskId)
+        state.setTaskStreamPreview(taskId)
+        return { taskId, committed: true }
+      }
+      await deleteUnreferencedImageIds([stored.id])
+      if (controller.signal.aborted) throw createAgentAbortError()
+      return { taskId, committed: current?.status === 'done' && current.outputImages.includes(stored.id) }
     }
 
     /** 结束失败图片卡片；已尝试发送却因传输中断而缺少终态时，记录结果待确认。 */
@@ -3241,6 +3273,8 @@ async function executeAgentRound(
     const callHybridImageApiSingle = async (opts: {
       taskId: string
       agentBatch?: boolean
+      accountQuota?: ImageQueueQuota
+      commitImage?: (image: AgentApiResultImage, rawResponsePayload?: string) => Promise<boolean>
       beforeStart?: () => Promise<void>
       prompt: string
       referenceImageDataUrls: string[]
@@ -3249,9 +3283,35 @@ async function executeAgentRound(
       signal: AbortSignal
       onPartialImage?: (event: { image: string; partialImageIndex?: number }) => void | Promise<void>
     }) => {
+      /** 为逐项和整包结果保留相同的成图参数与不含图片内容的响应摘要。 */
+      const getBatchResult = (result: CallApiResult) => {
+        const dataUrl = result.images[0]
+        return {
+          image: dataUrl ? {
+            dataUrl,
+            actualParams: result.actualParamsList?.[0] ?? result.actualParams,
+            revisedPrompt: result.revisedPrompts?.[0] ?? opts.prompt,
+          } satisfies AgentApiResultImage : null,
+          error: result.failedRequests?.[0]?.error ?? (dataUrl ? null : '接口未返回图片数据'),
+          rawResponsePayload: JSON.stringify({
+            imageCount: result.images.length,
+            actualParams: result.actualParams,
+            actualParamsList: result.actualParamsList,
+            revisedPrompts: result.revisedPrompts,
+            rawImageUrls: result.rawImageUrls,
+            failedRequests: result.failedRequests,
+          }, null, 2),
+        }
+      }
+      const commitImage = opts.commitImage
       const result = await callImageApi({
         settings: imageRequestSettings,
         agentBatch: opts.agentBatch,
+        accountQuota: opts.accountQuota,
+        commitBatchResult: commitImage && imageProfile.provider === 'openai' ? async (result) => {
+          const { image, rawResponsePayload } = getBatchResult(result)
+          return image ? commitImage(image, rawResponsePayload) : false
+        } : undefined,
         beforeStart: opts.beforeStart,
         signal: opts.signal,
         isCancelled: () => opts.signal.aborted || !useStore.getState().tasks.some((task) => task.id === opts.taskId),
@@ -3281,23 +3341,7 @@ async function executeAgentRound(
         },
       })
       if (opts.signal.aborted) throw createAgentAbortError()
-      const dataUrl = result.images[0]
-      return {
-        image: dataUrl ? {
-          dataUrl,
-          actualParams: result.actualParamsList?.[0] ?? result.actualParams,
-          revisedPrompt: result.revisedPrompts?.[0] ?? opts.prompt,
-        } satisfies AgentApiResultImage : null,
-        error: result.failedRequests?.[0]?.error ?? (dataUrl ? null : '接口未返回图片数据'),
-        rawResponsePayload: JSON.stringify({
-          imageCount: result.images.length,
-          actualParams: result.actualParams,
-          actualParamsList: result.actualParamsList,
-          revisedPrompts: result.revisedPrompts,
-          rawImageUrls: result.rawImageUrls,
-          failedRequests: result.failedRequests,
-        }, null, 2),
-      }
+      return getBatchResult(result)
     }
 
     /** 执行混合模式单图工具；已删除卡片的取消结果不写入模型的工具输出。 */
@@ -3397,6 +3441,12 @@ async function executeAgentRound(
         batchExecutionItems.push({ item, taskId, batchToolCallId, references, taskParams })
       }
 
+      // 同一工具批次只验证一次图片密钥的归属，所有卡片共用已核实的账号额度。
+      const accountQuota = IS_SITE_MODE && imageProfile.provider === 'openai'
+        ? await prepareSiteImageQuota(imageProfile, controller.signal)
+        : undefined
+      if (controller.signal.aborted) throw createAgentAbortError()
+
       // 各卡片独立结算，按模型提供的顺序汇总；较慢的请求不会延迟其他卡片的失败提示。
       const batchResults = await Promise.all(batchExecutionItems.map(async ({ item, taskId, batchToolCallId, references, taskParams }) => {
         /** 发出每次请求前先落盘；页面随后中断时应提示核对结果，避免误判为未发送。 */
@@ -3418,10 +3468,17 @@ async function executeAgentRound(
         try {
           if (references.missing.length) throw new Error(`参考图不可用：${references.missing.join('、')}，请重新选择原图。`)
           let committed = false
+          /** 将本批次项的最终图关联到原卡片，只在图片和任务均已持久化后确认。 */
+          const commitBatchImage = async (image: AgentApiResultImage, rawResponsePayload?: string) => {
+            committed = (await completeAgentImageTask({ ...image, toolCallId: batchToolCallId }, rawResponsePayload)).committed
+            return committed
+          }
           const batchResult = requestSettings.agentApiConfigMode === 'hybrid'
             ? await callHybridImageApiSingle({
                 taskId,
                 agentBatch: true,
+                accountQuota,
+                commitImage: commitBatchImage,
                 beforeStart,
                 prompt: item.prompt,
                 referenceImageDataUrls: references.dataUrls,
@@ -3432,6 +3489,7 @@ async function executeAgentRound(
               })
             : await callBatchImageSingle({
                 profile: imageProfile,
+                accountQuota,
                 params: taskParams,
                 batchItemId: item.id,
                 prompt: item.prompt,
@@ -3444,12 +3502,7 @@ async function executeAgentRound(
                 beforeStart,
                 onRequestState: (state, position) => updateAgentImageQueueState(taskId, state, position),
                 onPartialImage: shouldStreamAssistantMessage ? onPartialImage : undefined,
-                onImageToolCompleted: shouldStreamAssistantMessage
-                  ? async (image) => {
-                      if (controller.signal.aborted) return
-                      committed = (await completeAgentImageTask({ ...image, toolCallId: batchToolCallId })).committed
-                    }
-                  : undefined,
+                onImageToolCompleted: commitBatchImage,
               })
 
           if (controller.signal.aborted) throw createAgentAbortError()

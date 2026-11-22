@@ -94,6 +94,55 @@ describe('callBatchImageSingle', () => {
     expect(onImageToolCompleted).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['已保存', '旧回调', '拒绝保存', '写入失败'])('单图批次仅在确认最终图保存后提前释放响应（%s）', async (scenario) => {
+    const caller = new AbortController()
+    let stream!: ReadableStreamDefaultController<Uint8Array>
+    const cancel = vi.fn()
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new ReadableStream({
+      start(controller) { stream = controller }, cancel,
+    }), { headers: { 'Content-Type': 'text/event-stream' } }))
+    const emit = (event: unknown) => stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+    let finish!: () => void
+    const writing = new Promise<void>((resolve) => { finish = resolve })
+    const saved = vi.fn(async () => {
+      await writing
+      if (scenario === '写入失败') throw new Error('写入失败')
+      return scenario === '旧回调' ? undefined : scenario === '已保存'
+    })
+    const request = callBatchImageSingle({
+      profile: createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true }), signal: caller.signal,
+      params: DEFAULT_PARAMS, batchItemId: 'one', prompt: 'test', referenceImageDataUrls: [], onImageToolCompleted: saved,
+    })
+    try {
+      emit({ type: 'response.image_generation_call.partial_image', partial_image_b64: 'cA==' })
+      emit({ type: 'response.output_item.done', item: { type: 'message', id: 'text', content: [] } })
+      emit({ type: 'response.output_item.done', item: { type: 'image_generation_call', status: 'generating', result: 'cA==' } })
+      const item = { type: 'image_generation_call', id: 'ig_1', status: 'completed', result: 'ZmluYWw=' }
+      emit({ type: 'response.output_item.done', item })
+      await vi.waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
+      expect(cancel).not.toHaveBeenCalled()
+      finish()
+      if (scenario === '旧回调') {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(cancel).not.toHaveBeenCalled()
+        emit({ type: 'response.completed', response: { output: [item] } })
+      }
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1), { timeout: 350 })
+      const result = await request
+      if (scenario === '已保存' || scenario === '旧回调') expect(result.image?.toolCallId).toBe('ig_1')
+      else {
+        expect(result.image).toBeNull()
+        expect(result.error).toBeTruthy()
+      }
+      expect(saved).toHaveBeenCalledTimes(1)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      finish()
+      caller.abort()
+      await request
+    }
+  })
+
   it('未请求流式但上游实际以 SSE 返回时，仍能交付图片', async () => {
     mockAgentStream([{ type: 'response.completed', response: { output: [
       { type: 'image_generation_call', id: 'ig_1', status: 'completed', result: 'ZmluYWw=' },

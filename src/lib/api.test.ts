@@ -83,10 +83,34 @@ describe('callImageApi', () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(response)
     const profile = createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true, timeout: 0.1 })
     const pending = callImageApi({ settings: normalizeSettings({ profiles: [profile] }), params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat' })
-    if (ending === 'error') await expect(pending).rejects.toThrow('上游拒绝')
-    else if (ending === 'preview') await expect(pending).rejects.toThrow('最终图片')
+    if (ending === 'preview') await expect(pending).rejects.toThrow('最终图片')
     else expect((await pending).images).toEqual(['data:image/png;base64,YWJj'])
   }, 1000)
+
+  it.each(['failed', 'incomplete'] as const)('Responses %s 快照只交付已完成图，只有失败项则保留上游原因', async (status) => {
+    const profile = createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: true })
+    const opts = { settings: normalizeSettings({ profiles: [profile] }), params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat' }
+    const image = { type: 'image_generation_call', id: 'ok', result: 'YWJj', status: 'completed' }
+    const bad = { ...image, id: 'bad', result: 'cGFydA==', status }
+    const fetch = vi.spyOn(globalThis, 'fetch')
+    for (const output of [[image, bad], [bad]]) {
+      const event = { type: 'response.' + status, response: { status, output, error: { message: '上游中断' } } }
+      fetch.mockResolvedValueOnce(new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } }))
+      if (output.length === 2) expect((await callImageApi(opts)).images).toEqual(['data:image/png;base64,YWJj'])
+      else await expect(callImageApi(opts)).rejects.toThrow('上游中断')
+    }
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['failed', 'incomplete'])('Responses 同步快照跳过带结果的 %s 图项', async (status) => {
+    const profile = createDefaultOpenAIProfile({ apiMode: 'responses', streamImages: false })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ output: [
+      { type: 'image_generation_call', status, result: 'cGFydA==' },
+      { type: 'image_generation_call', result: 'YWJj' },
+    ] }))
+    const result = await callImageApi({ settings: normalizeSettings({ profiles: [profile] }), params: DEFAULT_PARAMS, inputImageDataUrls: [], prompt: 'cat' })
+    expect(result.images).toEqual(['data:image/png;base64,YWJj'])
+  })
   it.each([false, true])('sends explicit 2.6 complexity and preserves image parameters for edit=%s', async (edit) => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => String(url).startsWith('data:')
       ? new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'Content-Type': 'image/png' } })

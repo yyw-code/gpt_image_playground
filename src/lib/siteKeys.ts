@@ -57,13 +57,48 @@ export function getSiteKeyUnavailableReason(item: SiteKey, provider: string, req
   return null
 }
 
+/** 从部署同源的固定个人接口读取对象；每次请求前后校验原登录，失败时只抛出脱敏错误。 */
+export async function fetchSitePanelData(
+  profile: ApiProfile, token: string, resource: 'profile' | { page: number; pageSize: number }, signal: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const error = getSiteKeyAccessError(profile)
+  if (error) throw new Error(error)
+  if (!token || token !== readSiteSessionToken()) throw new Error('主站登录已变化，请重新获取密钥')
+  if (resource !== 'profile' && (!Number.isSafeInteger(resource.page) || resource.page < 1 ||
+    !Number.isSafeInteger(resource.pageSize) || resource.pageSize < 1)) throw new Error('密钥列表页码无效')
+  const path = resource === 'profile' ? '/api/v1/user/profile' : `/api/v1/keys?page=${resource.page}&page_size=${resource.pageSize}`
+  let response: Response
+  try {
+    response = await fetch(path, {
+      method: 'GET', headers: { Authorization: `Bearer ${token}` },
+      credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+    })
+  } catch {
+    throw new Error('无法读取个人密钥，请检查主站连接后重试')
+  }
+  if (response.status === 401) throw new Error('主站登录已失效，请重新登录后获取密钥')
+  if (response.status === 403) throw new Error('没有读取个人密钥的权限')
+  if (!response.ok) throw new Error(`读取个人密钥失败（HTTP ${response.status}）`)
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch {
+    throw new Error('无法读取个人密钥，请检查主站连接后重试')
+  }
+  if (!body || typeof body !== 'object' || !('code' in body) || body.code !== 0 || !('data' in body)
+    || !body.data || typeof body.data !== 'object' || Array.isArray(body.data)) throw new Error('个人密钥列表格式异常，请在主站查看密钥')
+  if (token !== readSiteSessionToken()) throw new Error('主站登录已变化，请重新获取密钥')
+  const currentError = getSiteKeyAccessError(profile)
+  if (currentError) throw new Error(currentError)
+  return body.data as Record<string, unknown>
+}
+
 /** 按登录身份分页读取本人密钥及分组生图权限；失败时不回显凭据或响应内容。 */
 export async function fetchSiteKeys(profile: ApiProfile, page = 1, signal?: AbortSignal): Promise<SiteKeyPage> {
   const error = getSiteKeyAccessError(profile)
   if (error) throw new Error(error)
   const token = readSiteSessionToken()
   if (!token) throw new Error('请先登录主站，再获取个人密钥')
-  if (!Number.isSafeInteger(page) || page < 1) throw new Error('密钥列表页码无效')
   if (signal?.aborted) throw new DOMException('密钥查询已取消', 'AbortError')
   const controller = new AbortController()
   /** 将卸载或配置切换传递给请求，避免旧结果覆盖当前账号。 */
@@ -71,26 +106,11 @@ export async function fetchSiteKeys(profile: ApiProfile, page = 1, signal?: Abor
   signal?.addEventListener('abort', cancel, { once: true })
   const timer = setTimeout(cancel, 15000)
   try {
-    let response: Response
-    try {
-      response = await fetch(`/api/v1/keys?page=${page}&page_size=20`, {
-        method: 'GET', headers: { Authorization: `Bearer ${token}` },
-        credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal,
-      })
-    } catch {
-      throw new Error('无法读取个人密钥，请检查主站连接后重试')
-    }
-    if (response.status === 401) throw new Error('主站登录已失效，请重新登录后获取密钥')
-    if (response.status === 403) throw new Error('没有读取个人密钥的权限')
-    if (!response.ok) throw new Error(`读取个人密钥失败（HTTP ${response.status}）`)
-    const body: unknown = await response.json()
-    if (!body || typeof body !== 'object' || !('code' in body) || body.code !== 0 || !('data' in body)
-      || !body.data || typeof body.data !== 'object' || !('items' in body.data) || !Array.isArray(body.data.items)
-      || !('pages' in body.data) || typeof body.data.pages !== 'number' || !Number.isSafeInteger(body.data.pages) || body.data.pages < 0) {
+    const data = await fetchSitePanelData(profile, token, { page, pageSize: 20 }, controller.signal)
+    if (!Array.isArray(data.items) || typeof data.pages !== 'number' || !Number.isSafeInteger(data.pages) || data.pages < 0) {
       throw new Error('个人密钥列表格式异常，请在主站查看密钥')
     }
-    if (token !== readSiteSessionToken()) throw new Error('主站登录已变化，请重新获取密钥')
-    const items: SiteKey[] = body.data.items.map((value: unknown) => {
+    const items: SiteKey[] = data.items.map((value: unknown) => {
       if (!value || typeof value !== 'object') throw new Error('个人密钥列表格式异常')
       const item = value as Record<string, unknown>
       if (typeof item.id !== 'number' || !Number.isSafeInteger(item.id) || item.id < 1
@@ -111,7 +131,7 @@ export async function fetchSiteKeys(profile: ApiProfile, page = 1, signal?: Abor
       }
     })
     if (controller.signal.aborted) throw new DOMException('密钥查询已取消', 'AbortError')
-    return { items, page, pages: body.data.pages }
+    return { items, page, pages: data.pages }
   } catch (error) {
     if (signal?.aborted) throw new DOMException('密钥查询已取消', 'AbortError')
     if (controller.signal.aborted) throw new Error('密钥查询超时，请重试')

@@ -1,10 +1,16 @@
 import { SiteUserConcurrencyError } from './siteUserConcurrency'
 
+/** 仅归属已验证的同站用户和密钥共用 scope。read 查询用户上限与全账号活动请求快照。 */
+export interface ImageQueueQuota {
+  scope: string
+  read: (signal: AbortSignal) => Promise<{ maxConcurrency: number; currentConcurrency?: number } | null>
+}
+
 interface QueueOptions {
-  /** 同页 Grok 与 OpenAI/Agent 分别共享十个槽位，后端仍可施加统一限流。 */
   lane?: 'openai' | 'grok'
-  /** 本站 Agent 图片批次共享更小的并发额度，避免一次请求占满个人账户的用户槽。 */
+  /** 本站 Agent 批量工具允许在用户槽明确拒收后退避重试。 */
   agentBatch?: boolean
+  accountQuota?: ImageQueueQuota
   /** 发送前先持久化该次尝试，失败或在写盘期间取消时不发送。 */
   beforeStart?: () => Promise<void>
   signal?: AbortSignal
@@ -12,98 +18,197 @@ interface QueueOptions {
   onState?: (state: 'queued' | 'running' | 'finished', position: number) => void
 }
 
+interface BatchAccount {
+  active: number
+  inFlight: number
+  /** 同一账号最近一次确认的硬上限，查询临时不可用时继续约束后续图片。 */
+  maxConcurrency: number
+  capacity: number
+  learnedLimit: number
+  successes: number
+  refusalGeneration: number
+  resumeAt: number
+  refreshAt: number
+  reading?: AbortController
+}
+
 interface QueueEntry {
   options: QueueOptions
+  account?: BatchAccount
+  position: number
   start: () => Promise<void>
   cancel: () => void
 }
 
 const waiting: QueueEntry[] = []
 const active = { openai: 0, grok: 0 }
-// 每条供应商队列的页面并发上限，跨任务共用，不能绕过服务端配额。
+// 已核对的账号按 scope 合并；未识别的批次共享退避状态，与已验证账号的快照隔离。
+const accounts = new Map<string | undefined, BatchAccount>()
 const IMAGE_REQUEST_CONCURRENCY = 10
-const AGENT_BATCH_CONCURRENCY = 2
-const AGENT_BATCH_RETRY_DELAYS = [2000, 4000]
-let activeAgentBatch = 0
-let agentBatchResumeAt = 0
-let agentBatchTimer: ReturnType<typeof setTimeout> | undefined
+const RETRY_DELAYS = [2000, 4000]
+const QUOTA_POLL_MS = 5000
+const QUOTA_TIMEOUT_MS = 3000
+let wakeTimer: ReturnType<typeof setTimeout> | undefined
 
-/** 更新等待位置并运行有可用槽位的最早请求；Agent 冷却期间仍可调度其他请求。 */
+/** 每个账号同时只发一次查询；占用快照过期时只解除外部占用估算，保留该账号最近核实的硬上限。 */
+async function refreshAccountQuota(account: BatchAccount, quota: ImageQueueQuota) {
+  const controller = new AbortController()
+  account.reading = controller
+  const timer = setTimeout(() => controller.abort(), QUOTA_TIMEOUT_MS)
+  try {
+    const interrupted = new Promise<null>((resolve) => {
+      controller.signal.addEventListener('abort', () => resolve(null), { once: true })
+    })
+    const snapshot = await Promise.race([Promise.resolve().then(() => quota.read(controller.signal)), interrupted])
+    account.capacity = account.maxConcurrency
+    if (snapshot && Number.isSafeInteger(snapshot.maxConcurrency) && snapshot.maxConcurrency > 0) {
+      account.maxConcurrency = Math.min(IMAGE_REQUEST_CONCURRENCY, snapshot.maxConcurrency)
+      // 本页已派发且仍在途的 Agent 图片可能已计入读数，本次能使用的槽位只扣除估算的外部占用。
+      const used = snapshot.currentConcurrency
+      const external = used !== undefined && Number.isSafeInteger(used) ? Math.max(0, used - account.inFlight) : 0
+      account.capacity = Math.max(0, Math.min(IMAGE_REQUEST_CONCURRENCY, snapshot.maxConcurrency - external))
+    }
+  } catch {
+    account.capacity = account.maxConcurrency
+  } finally {
+    clearTimeout(timer)
+    account.reading = undefined
+    account.refreshAt = Date.now() + QUOTA_POLL_MS
+    drainImageQueue()
+  }
+}
+
+/** 按入队顺序分配页面和账号槽位；不同账号及普通画廊可以越过正在等待快照或退避的批次。 */
 function drainImageQueue() {
+  clearTimeout(wakeTimer)
+  let nextWakeAt = Infinity
   for (const entry of [...waiting]) {
     if (entry.options.signal?.aborted || entry.options.isCancelled?.()) entry.cancel()
   }
-  waiting.forEach((entry, index) => entry.options.onState?.('queued', index + 1))
-  const index = waiting.findIndex((entry) => {
+  for (const [scope, account] of accounts) {
+    if (!account.active && !waiting.some((entry) => entry.account === account)) {
+      accounts.delete(scope)
+      account.reading?.abort()
+    }
+  }
+  for (const entry of [...waiting]) {
+    // 前一项的回调可能同步取消其他任务；快照中的已移除项不再执行。
+    const index = waiting.indexOf(entry)
+    if (index < 0) continue
     const lane = entry.options.lane ?? 'openai'
-    return active[lane] < IMAGE_REQUEST_CONCURRENCY &&
-      (!entry.options.agentBatch || activeAgentBatch < AGENT_BATCH_CONCURRENCY && Date.now() >= agentBatchResumeAt)
+    if (active[lane] >= IMAGE_REQUEST_CONCURRENCY) continue
+    const account = entry.account
+    if (account) {
+      if (Date.now() < account.resumeAt) {
+        nextWakeAt = Math.min(nextWakeAt, account.resumeAt)
+        continue
+      }
+      const quota = entry.options.accountQuota
+      if (quota && !account.reading && Date.now() >= account.refreshAt) void refreshAccountQuota(account, quota)
+      if (account.reading) continue
+      if (account.active >= Math.min(account.capacity, account.learnedLimit)) {
+        if (quota) nextWakeAt = Math.min(nextWakeAt, account.refreshAt)
+        continue
+      }
+      account.active++
+    }
+    waiting.splice(index, 1)
+    entry.position = 0
+    active[lane]++
+    void entry.start().finally(() => {
+      active[lane]--
+      if (account) account.active--
+      drainImageQueue()
+    })
+  }
+  waiting.forEach((entry, index) => {
+    if (entry.position === index + 1) return
+    entry.position = index + 1
+    entry.options.onState?.('queued', entry.position)
   })
-  if (index < 0) return
-  const [next] = waiting.splice(index, 1)
-  const lane = next.options.lane ?? 'openai'
-  active[lane]++
-  if (next.options.agentBatch) activeAgentBatch++
-  void next.start().finally(() => {
-    active[lane]--
-    if (next.options.agentBatch) activeAgentBatch--
-    drainImageQueue()
-  })
-  drainImageQueue()
+  if (Number.isFinite(nextWakeAt)) wakeTimer = setTimeout(drainImageQueue, Math.max(0, nextWakeAt - Date.now()))
 }
 
-/** 将单图请求排队。本站 Agent 批次在网关确认未受理时有限回队，等待期间可取消且不占请求槽位。 */
-export function enqueueImageRequest<T>(worker: () => Promise<T>, options: QueueOptions = {}): Promise<T> {
+/** 将单图请求排队。用户槽明确拒收时收紧该账号的并发额度，随后每成功执行一个窗口至多加一。 */
+export function enqueueImageRequest<T>(worker: () => Promise<T>, options: QueueOptions & {
+  /** 部分接口会用正常返回值承载单图错误，只有实际成功的结果允许调高窗口。 */
+  isSuccessful?: (result: T) => boolean
+} = {}): Promise<T> {
+  let account: BatchAccount | undefined
+  if (options.agentBatch) {
+    const scope = options.accountQuota?.scope
+    account = accounts.get(scope)
+    if (!account) {
+      account = {
+        active: 0, inFlight: 0, maxConcurrency: IMAGE_REQUEST_CONCURRENCY,
+        capacity: IMAGE_REQUEST_CONCURRENCY, learnedLimit: IMAGE_REQUEST_CONCURRENCY,
+        successes: 0, refusalGeneration: 0, resumeAt: 0, refreshAt: 0,
+      }
+      accounts.set(scope, account)
+    }
+  }
   return new Promise<T>((resolve, reject) => {
     let retries = 0
-    const removeAbortListener = () => options.signal?.removeEventListener('abort', entry.cancel)
+    const onAbort = () => {
+      entry.cancel()
+      drainImageQueue()
+    }
+    const removeAbortListener = () => options.signal?.removeEventListener('abort', onAbort)
     const entry: QueueEntry = {
-      options,
+      options, account, position: 0,
       cancel: () => {
         const index = waiting.indexOf(entry)
         if (index < 0) return
         waiting.splice(index, 1)
         removeAbortListener()
         options.onState?.('finished', 0)
-        waiting.forEach((item, position) => item.options.onState?.('queued', position + 1))
         reject(new DOMException('任务已取消', 'AbortError'))
       },
       start: async () => {
         removeAbortListener()
+        const generation = account?.refusalGeneration
+        let sent = false
         try {
           if (options.beforeStart) {
             await options.beforeStart()
             if (options.signal?.aborted || options.isCancelled?.()) throw new DOMException('任务已取消', 'AbortError')
           }
           options.onState?.('running', 0)
-          resolve(await worker())
+          sent = true
+          if (account) account.inFlight++
+          const result = await worker()
+          if (account && account.learnedLimit < IMAGE_REQUEST_CONCURRENCY &&
+              generation === account.refusalGeneration && (options.isSuccessful?.(result) ?? true) &&
+              ++account.successes >= account.learnedLimit) {
+            account.learnedLimit++
+            account.successes = 0
+          }
+          resolve(result)
         } catch (error) {
-          const retryDelay = AGENT_BATCH_RETRY_DELAYS[retries]
-          if (options.agentBatch && error instanceof SiteUserConcurrencyError && retryDelay !== undefined &&
-              !options.signal?.aborted && !options.isCancelled?.()) {
-            // 仅重试已被网关拒绝的图片。较长的 Retry-After 交回用户，绝不提前重发。
-            const delay = Math.max(retryDelay, error.retryAfterMs ?? 0)
-            if (delay <= 60_000) {
+          if (sent && account && error instanceof SiteUserConcurrencyError && !options.signal?.aborted && !options.isCancelled?.()) {
+            if (generation === account.refusalGeneration) {
+              account.learnedLimit = Math.max(1, Math.floor(Math.min(account.learnedLimit, account.active) / 2))
+              account.successes = 0
+              account.refusalGeneration++
+            }
+            const delay = Math.max(RETRY_DELAYS[retries] ?? 0, error.retryAfterMs ?? 0)
+            if (retries < RETRY_DELAYS.length && delay <= 60_000) {
               retries++
-              agentBatchResumeAt = Math.max(agentBatchResumeAt, Date.now() + delay)
-              clearTimeout(agentBatchTimer)
-              agentBatchTimer = setTimeout(() => {
-                agentBatchResumeAt = 0
-                agentBatchTimer = undefined
-                drainImageQueue()
-              }, agentBatchResumeAt - Date.now())
+              account.resumeAt = Math.max(account.resumeAt, Date.now() + delay)
               waiting.push(entry)
-              options.signal?.addEventListener('abort', entry.cancel, { once: true })
+              options.signal?.addEventListener('abort', onAbort, { once: true })
               return
             }
           }
           reject(error)
+        } finally {
+          if (account && sent) account.inFlight--
         }
         options.onState?.('finished', 0)
       },
     }
     waiting.push(entry)
-    options.signal?.addEventListener('abort', entry.cancel, { once: true })
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     drainImageQueue()
   })
 }
