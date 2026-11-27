@@ -2,7 +2,7 @@ import type { AppSettings, ResponsesOutputItem, TaskParams } from '../types'
 import { blobToDataUrl } from './dataUrl'
 import { apiFetch, isTauri } from './platform'
 import type { ImageQueueQuota } from './imageRequestQueue'
-import { checkSiteUserSlot, SiteUserConcurrencyError } from './siteUserConcurrency'
+import { checkSiteUserSlot, getRetryAfterMs, SiteImageRateLimitError, SiteUserConcurrencyError } from './siteUserConcurrency'
 
 export const MIME_MAP: Record<string, string> = {
   png: 'image/png',
@@ -23,7 +23,7 @@ export interface CallApiOptions {
   nativeTransparentBackground?: boolean
   /** 本站 Agent 批量工具的单图任务，加入对应的并发与退避调度。 */
   agentBatch?: boolean
-  /** 此批次经过密钥归属核对的账号容量；仅本站 Agent 批次读取。 */
+  /** 已核对密钥归属的主站账号额度，画廊与 Agent 在同账号下共享。 */
   accountQuota?: ImageQueueQuota
   /** Agent 队列取得槽位后、开始发送前，等待本次尝试写入本地历史。 */
   beforeStart?: () => Promise<void>
@@ -255,13 +255,15 @@ export async function fetchImageUrlAsDataUrl(url: string, fallbackMime: string, 
   return blobToDataUrl(blob, fallbackMime)
 }
 
-/** 读取接口错误；仅指定本站批量请求信号时，将明确未受理的用户槽拒绝交给排队层。 */
-export async function getApiErrorMessage(response: Response, userSlotSignal?: AbortSignal): Promise<string> {
+/** 读取接口错误；本站槽位拒绝与官方图片组的临时限流分别交给队列决定重排或暂停。 */
+export async function getApiErrorMessage(response: Response, userSlotSignal?: AbortSignal, officialImageGroup = false): Promise<string> {
   let errorMsg = `HTTP ${response.status}`
+  let errorCode: unknown
   const textResponse = response.clone()
   try {
     const errJson = await response.json()
     checkSiteUserSlot(response, errJson, userSlotSignal)
+    errorCode = errJson.error?.code ?? errJson.error?.type
     if (errJson.error?.message) errorMsg = errJson.error.message
     else if (typeof errJson.detail === 'string') errorMsg = errJson.detail
     else if (Array.isArray(errJson.detail)) errorMsg = errJson.detail.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)).join('\n')
@@ -277,6 +279,11 @@ export async function getApiErrorMessage(response: Response, userSlotSignal?: Ab
     } catch {
       /* ignore */
     }
+  }
+  if (officialImageGroup && !userSlotSignal?.aborted && (response.status === 429 || response.status === 503)) {
+    const delay = getRetryAfterMs(response)
+    const temporary = ['rate_limit_exceeded', 'rate_limit_error', 'gateway_concurrency_limit', 'slow_down', 'server_is_overloaded', 'overloaded_error'].includes(String(errorCode))
+    if (temporary || (!errorCode && delay !== undefined)) throw new SiteImageRateLimitError(errorMsg, delay)
   }
   return errorMsg
 }

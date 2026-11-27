@@ -16,6 +16,19 @@ async function setupSite() {
 }
 
 describe('本站配置连接策略', () => {
+  it('本人图片组按官方 API 执行；切换其他密钥、服务商或部署后恢复保存的 CLI 偏好', async () => {
+    const p = await setupSite()
+    const profile = { ...p.site, baseUrl: 'https://northbytehub.52ym.xyz/v1', codexCli: true, apiKey: 'fixture-image' }
+    p.setSiteConnection(profile)
+    const selected = { ...profile, siteImageKeyTag: p.getSiteImageKeyTag(profile.baseUrl, profile.apiKey) }
+    expect(p.usesCodexCli(selected)).toBe(false)
+    expect(p.usesCodexCli({ ...selected, apiKey: 'fixture-changed' })).toBe(true)
+    expect(p.isSiteOfficialImageProfile({ ...selected, provider: 'grok' })).toBe(false)
+    const other = { ...selected, baseUrl: p.site.baseUrl, siteImageKeyTag: p.getSiteImageKeyTag(p.site.baseUrl, profile.apiKey) }
+    p.setSiteConnection(other)
+    expect(p.isSiteOfficialImageProfile(other)).toBe(false)
+  })
+
   it('创建、复制和持久化后的多配置保留独立密钥、模型、顺序及 Agent 引用', async () => {
     const p = await setupSite()
     const image = { ...p.site, id: 'image', apiKey: 'image-key', model: 'image-model' }

@@ -30,7 +30,7 @@ import { DEFAULT_AGENT_MAX_TOOL_ROUNDS, DEFAULT_PARAMS } from './types'
 import { DEFAULT_SETTINGS, getTaskApiConfigScope, getActiveApiProfile, getAgentImageApiProfile, getAgentTextApiProfile, getCustomProviderDefinition, mergeImportedSettings, mergePresetImportedSettings, migrateLegacyGrokTask, normalizeSettings, resolveApiProfileModel, splitModelList, validateApiProfile } from './lib/apiProfiles'
 import { enforcePresetConfigPolicy, getPresetConfig, getPresetProfileIds, getPresetProfileSourceId, getPresetProviderIds, isPresetConfigDeletionPrevented, isPresetConfigOnlyEnabled, isPresetConfigParamsLocked, isPresetProfile, isPresetProviderDeletionPrevented } from './lib/presetConfig'
 import { IS_SITE_MODE } from './lib/siteMode'
-import { isSiteApiProfile } from './lib/siteProfiles'
+import { isSiteApiProfile, isSiteOfficialImageProfile, usesCodexCli } from './lib/siteProfiles'
 import { dismissAllTooltips } from './lib/tooltipDismiss'
 import { getTaskPromptText, remapImageMentionsForOrder, replaceImageMentionsForApi, stripImageMentionMarkers } from './lib/promptImageMentions'
 import {
@@ -70,7 +70,7 @@ import { getFalErrorMessage, getFalQueuedImageResult } from './lib/falAiImageApi
 import { getCustomQueuedImageResult } from './lib/openaiCompatibleImageApi'
 import { validateMaskMatchesImage } from './lib/canvasImage'
 import { orderInputImagesForMask } from './lib/mask'
-import { getImageSubmissionError, getChangedParams, normalizeParamsForSettings } from './lib/paramCompatibility'
+import { getAgentImageParams, getImageSubmissionError, getChangedParams, normalizeParamsForSettings } from './lib/paramCompatibility'
 import { getGrokImageInputError } from './lib/grokImage'
 import { runWithConcurrency, splitBatchPrompts } from './lib/batchPrompts'
 import { addTaskReferencedImageIds, createImageReferenceCheck } from './lib/storedImageReferences'
@@ -1333,9 +1333,11 @@ export function taskMatchesSearchQuery(task: TaskRecord, query: string) {
   return prompt.includes(q) || paramStr.includes(q) || errorStr.includes(q)
 }
 
+/** 为可能需要 CLI 的配置提示兼容模式；已识别为官方图片组时保持原生参数。 */
 export function showCodexCliPrompt(force = false, reason = '接口返回的提示词已被改写') {
   const state = useStore.getState()
   const settings = state.settings
+  if (isSiteOfficialImageProfile(getActiveApiProfile(settings))) return
   const promptKey = getCodexCliPromptKey(settings)
   if (!force && (settings.codexCli || state.dismissedCodexCliPrompts.includes(promptKey))) return
   const promptRewriteGuardMessage = settings.allowPromptRewrite
@@ -2598,7 +2600,7 @@ async function continueRecoveredAgentRound(taskId: string) {
   }
 }
 
-/** 提交 Agent 消息并异步执行轮次；同一会话准备图片期间只接受一次提交，保存失败时保留草稿。 */
+/** 按生图配置校验参数并提交 Agent 消息；同一会话准备图片期间只接受一次提交，保存失败时保留草稿。 */
 export async function submitAgentMessage() {
   const state = useStore.getState()
   const { settings, prompt, inputImages, maskDraft, params, showToast } = state
@@ -2632,7 +2634,7 @@ export async function submitAgentMessage() {
   }
 
   const imageRequestSettings = createSettingsForApiProfile(normalizedSettings, imageProfile)
-  const imageParams = { ...params, n: DEFAULT_PARAMS.n, transparent_output: false }
+  const imageParams = getAgentImageParams(params, imageProfile)
   const parameterError = getImageSubmissionError(imageParams, imageRequestSettings)
   if (parameterError) {
     showToast(parameterError, 'error')
@@ -2770,7 +2772,7 @@ export async function submitAgentMessage() {
   void executeAgentRound(conversation.id, roundId, normalizedParams, requestSettings, activeProfile, imageProfile)
 }
 
-/** 重新生成指定轮次并保留已保存原图；取得本页锁后复核会话，未知图片经用户再次确认才重发。 */
+/** 按当前生图配置校验并重新生成指定轮次，保留已保存原图；未知图片经用户再次确认才重发。 */
 export async function regenerateAgentAssistantMessage(conversationId: string, roundId: string, confirmUnknown = false) {
   const owner = getGalleryTaskOwner()
   const generationOwnerId = owner ? await owner : undefined
@@ -2820,7 +2822,7 @@ export async function regenerateAgentAssistantMessage(conversationId: string, ro
   const inputImageIds = uniqueIds(sourceRound.inputImageIds)
   const requestSettings = createSettingsForApiProfile(normalizedSettings, activeProfile)
   const imageRequestSettings = createSettingsForApiProfile(normalizedSettings, imageProfile)
-  const imageParams = { ...params, n: DEFAULT_PARAMS.n, transparent_output: false }
+  const imageParams = getAgentImageParams(params, imageProfile)
   const parameterError = getImageSubmissionError(imageParams, imageRequestSettings)
   if (parameterError) {
     showToast(parameterError, 'error')
@@ -4211,8 +4213,8 @@ async function executeTask(taskId: string, retryIndices?: number[]) {
       ? result.revisedPrompts?.map((prompt) => {
           if (prompt == null) return prompt
           const withoutAspect = stripInjectedImageAspectRatioPrompt(prompt, requestPrompt, task.params.size, getRequestedImageAspectRatio(task.params))
-          const withoutLegacyAspect = activeProfile.codexCli ? stripInjectedImageAspectRatioPrompt(withoutAspect, requestPrompt, task.params.size) : withoutAspect
-          return activeProfile.codexCli && task.sourceMode !== 'agent'
+          const withoutLegacyAspect = usesCodexCli(activeProfile) ? stripInjectedImageAspectRatioPrompt(withoutAspect, requestPrompt, task.params.size) : withoutAspect
+          return usesCodexCli(activeProfile) && task.sourceMode !== 'agent'
             ? stripInjectedCodexCliSizePrompt(withoutLegacyAspect, requestPrompt, task.params.size)
             : withoutLegacyAspect
         })
@@ -4222,7 +4224,8 @@ async function executeTask(taskId: string, retryIndices?: number[]) {
       (revisedPrompt) => revisedPrompt?.trim() && revisedPrompt.trim() !== requestPrompt.trim(),
     )
     const hasRevisedPromptValue = shouldStoreRevisedPrompts && revisedPrompts?.some((revisedPrompt) => revisedPrompt?.trim())
-    if (taskExecutions.get(taskId) === execution && taskProvider === 'openai' && activeProfile.apiMode === 'responses' && !activeProfile.codexCli) {
+    if (taskExecutions.get(taskId) === execution && taskProvider === 'openai' && activeProfile.apiMode === 'responses' &&
+      !isSiteOfficialImageProfile(activeProfile) && !activeProfile.codexCli) {
       if (promptWasRevised) {
         showCodexCliPrompt()
       } else if (!hasRevisedPromptValue) {
@@ -4450,7 +4453,7 @@ export async function deleteFavoriteCollection(collectionId: string, deleteTasks
   useStore.getState().showToast(`已删除收藏夹「${collection.name}」`, 'success')
 }
 
-/** 按原编号补图；已发送或无法判明发送状态的中断位置先确认，重试记录写盘失败时保留原任务。 */
+/** 按原编号和原尺寸语义补图；发送状态未知时先确认，重试记录写盘失败时保留原任务。 */
 export async function retryTask(task: TaskRecord, requestIndex?: number, confirmUnknown = false) {
   const owner = getGalleryTaskOwner()
   const galleryOwnerId = owner ? await owner : undefined
@@ -4483,6 +4486,11 @@ export async function retryTask(task: TaskRecord, requestIndex?: number, confirm
   }
   const preservesOutputs = Boolean(retryIndices?.length && source.outputImages.length)
   const imageParameterMode = getImageParameterMode(activeProfile)
+  // 旧版 CLI 关闭时也可能以 native 保存比例任务；明确的比例快照不能当作官方精确像素重发。
+  if (isSiteOfficialImageProfile(activeProfile) && (source.params.imageAspectRatio !== undefined || source.imageParameterMode === 'composition')) {
+    useStore.getState().showToast('原任务使用比例构图，当前图片组使用官方原生尺寸。请恢复原通道后补图，或复用参数创建新任务。', 'error')
+    return
+  }
   if (preservesOutputs && (source.imageParameterMode && source.imageParameterMode !== imageParameterMode
     || source.apiProvider && source.apiProvider !== activeProfile.provider)) {
     useStore.getState().showToast('当前配置的参数模式或服务商已改变，请恢复原配置后补图，或复用参数创建新任务；已有图片保持不变。', 'error')

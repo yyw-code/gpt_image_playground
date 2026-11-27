@@ -1,6 +1,7 @@
 import type { ApiProfile } from '../types'
 import type { ImageQueueQuota } from './imageRequestQueue'
 import { fetchSitePanelData, getSiteKeyAccessError, readSiteSessionToken } from './siteKeys'
+import { getSiteImageKeyTag, isSiteOfficialImageProfile } from './siteProfiles'
 
 interface SiteImageQuotaSnapshot {
   userId: number
@@ -10,16 +11,19 @@ interface SiteImageQuotaSnapshot {
 // 每次占用采样最多读取 1000 个 Key，整轮超时或数据不齐时交由队列回退。
 const PAGE_SIZE = 100
 const MAX_PAGES = 10
+// 仅本页内记录同一登录已核实的图片组 Key 标记和账号硬上限，供后续任务遇到临时读取故障时沿用。
+let lastSessionTag = ''
+const knownLimits = new Map<string, SiteImageQuotaSnapshot>()
 
 /** 只接受 JSON 中可精确表示的整数，避免将缺少的归属或计数当成零。 */
 function isInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value)
 }
 
-/** 查询原登录的用户上限，遍历并校验本人全部 Key 的实时占用；不保留列表和密钥，不完整时返回 null。 */
+/** 查询原登录的用户上限与活动数；归属或数据不完整返回 null，查询异常返回 undefined。 */
 async function readSiteImageQuota(
   profile: ApiProfile, token: string, signal?: AbortSignal, expectedUserId?: number,
-): Promise<SiteImageQuotaSnapshot | null> {
+): Promise<SiteImageQuotaSnapshot | null | undefined> {
   if (signal?.aborted) throw new DOMException('账号并发查询已取消', 'AbortError')
   const controller = new AbortController()
   /** 将调用方取消或整轮查询超时传给正在等待的主站请求。 */
@@ -62,36 +66,53 @@ async function readSiteImageQuota(
     return { userId: account.id, usage: currentConcurrency === undefined ? { maxConcurrency } : { maxConcurrency, currentConcurrency } }
   } catch {
     if (signal?.aborted) throw new DOMException('账号并发查询已取消', 'AbortError')
-    return null
+    return undefined
   } finally {
     clearTimeout(timeout)
     signal?.removeEventListener('abort', abort)
   }
 }
 
-/** 为一个本站 Agent 批次验证登录及生成密钥归属；成功仅返回同账号调度标识和可取消的只读刷新入口。 */
+/** 为本站图片任务核对登录与密钥归属；同一登录读取失败时可沿用已确认的图片组账号硬上限。 */
 export async function prepareSiteImageQuota(profile: ApiProfile, signal?: AbortSignal): Promise<ImageQueueQuota | undefined> {
   if (signal?.aborted) throw new DOMException('账号并发查询已取消', 'AbortError')
   const token = readSiteSessionToken()
+  const sessionTag = token ? getSiteImageKeyTag('site-quota-session', token) : ''
+  if (sessionTag !== lastSessionTag) {
+    knownLimits.clear()
+    lastSessionTag = sessionTag
+  }
   if (!token || getSiteKeyAccessError(profile) || !profile.apiKey.trim() || /[*•…]/.test(profile.apiKey)) return
   const initial = await readSiteImageQuota(profile, token, signal)
   if (signal?.aborted) throw new DOMException('账号并发查询已取消', 'AbortError')
-  if (!initial) return
+  if (token !== readSiteSessionToken() || getSiteKeyAccessError(profile)) return
+  const tag = isSiteOfficialImageProfile(profile) ? profile.siteImageKeyTag : undefined
+  const sample = initial === undefined && tag ? knownLimits.get(tag) : initial
+  if (!sample) {
+    if (tag) knownLimits.delete(tag)
+    return
+  }
+  const userId = sample.userId
+  if (tag) knownLimits.set(tag, { userId, usage: { maxConcurrency: sample.usage.maxConcurrency } })
   // 同一批次的首次入队通常紧接归属查询，短时间内只消费一次该快照。
   let first = true
   const sampledAt = Date.now()
   return {
-    scope: `${window.location.origin}/user/${initial.userId}`,
+    scope: `${window.location.origin}/user/${userId}`,
     /** 账号变更时作废旧额度；后续刷新同时重新校验归属、上限和其他 Key 的占用。 */
     async read(signal) {
       if (signal.aborted) throw new DOMException('账号并发查询已取消', 'AbortError')
       if (readSiteSessionToken() !== token || getSiteKeyAccessError(profile)) return null
       if (first) {
         first = false
-        if (Date.now() - sampledAt < 1000) return initial.usage
+        if (Date.now() - sampledAt < 1000) return sample.usage
       }
-      const update = await readSiteImageQuota(profile, token, signal, initial.userId)
+      const update = await readSiteImageQuota(profile, token, signal, userId)
       if (signal.aborted) throw new DOMException('账号并发查询已取消', 'AbortError')
+      if (tag && sessionTag === lastSessionTag) {
+        if (update) knownLimits.set(tag, { userId, usage: { maxConcurrency: update.usage.maxConcurrency } })
+        else if (update === null) knownLimits.delete(tag)
+      }
       return update?.usage ?? null
     },
   }

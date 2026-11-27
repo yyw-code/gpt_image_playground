@@ -7,7 +7,7 @@ import { hasActiveDataOperations, trackDataTransfer } from '../lib/dataOperation
 import { isApiProxyAvailable, isApiProxyLocked, readClientDevProxyConfig } from '../lib/devProxy'
 import { isTauri } from '../lib/platform'
 import { IS_SITE_MODE } from '../lib/siteMode'
-import { getSiteConnection, isSiteApiProfile } from '../lib/siteProfiles'
+import { getSiteConnection, isSiteApiProfile, isSiteOfficialImageProfile, usesCodexCli } from '../lib/siteProfiles'
 import { useStore, exportData, importData, clearData, type SettingsTab } from '../store'
 import {
   createDefaultOpenAIProfile,
@@ -165,7 +165,7 @@ function isProfileApiProxyEligible(settings: AppSettings, profile: ApiProfile) {
   return !isAsyncCustomProvider(customProvider)
 }
 
-/** 管理画廊、Agent 及通用设置，展示本站参数和密钥选项及任务导入规则，返回时保存草稿。 */
+/** 管理画廊、Agent 及通用设置，按密钥分组展示当前生效的参数，返回时保存草稿。 */
 export default function SettingsPage() {
   const showSettings = useStore((s) => s.showSettings)
   const settingsTabRequest = useStore((s) => s.settingsTabRequest)
@@ -243,6 +243,9 @@ export default function SettingsPage() {
   const activeProfile = draft.profiles.find((profile) => profile.id === (editingProfileId ?? draft.activeProfileId)) ?? draft.profiles.find((profile) => profile.id === draft.activeProfileId) ?? draft.profiles[0] ?? getActiveApiProfile(draft)
   const activePresetDescription = getPresetProfileDescription(activeProfile.id)
   const activeProfileLocked = isPresetProfileLocked(activeProfile.id)
+  const officialImageGroup = isSiteOfficialImageProfile(activeProfile)
+  const officialImagesApi = officialImageGroup && activeProfile.apiMode === 'images'
+  const codexCli = usesCodexCli(activeProfile)
   const siteConnectionManaged = IS_SITE_MODE
   const activeProviderIsOpenAICompatible = isOpenAICompatibleProvider(draft, activeProfile.provider)
   const activeProviderUsesApiUrl = activeProviderIsOpenAICompatible || activeProfile.provider === 'fal'
@@ -1459,7 +1462,9 @@ export default function SettingsPage() {
                     className="rounded-xl bg-black/[0.04] px-3 py-2.5 text-sm text-gray-700 dark:bg-white/[0.06] dark:text-gray-200"
                   />
                   <div data-selectable-text className="mt-1.5 text-xs text-gray-500 dark:text-gray-500">
-                    {activeProfile.apiMode === 'responses'
+                    {officialImageGroup
+                      ? activeProfile.apiMode === 'responses' ? '由文本模型调用图片工具，参数按所选图片工具模型提供。' : '直接调用图片模型，尺寸、质量和格式按所选模型的官方 Images API 能力提供。'
+                      : activeProfile.apiMode === 'responses'
                       ? `需分别选择文本模型与图片工具模型。切换到此方式会关闭 CLI 和流式。${IS_SITE_MODE ? '本站已验证 gpt-6.1-sol + gpt-image-2.5-sunburst 的 PNG/JPEG/WebP 与横竖比例，未承诺 4K。' : ''}旧任务不会随配置换路。`
                       : IS_SITE_MODE ? '直接调用图片模型；本站当前仅开放 PNG，JPEG/WebP 保留但置灰。' : '直接调用图片模型，参数按模型与通道能力提供。'}
                     {!activeProfile.model.trim() && <p role="status" className="mt-1 text-amber-600">{activeProfile.apiMode === 'responses' ? '请先选择文本模型；不会自动替换模型。' : '请先选择图片模型。'}</p>}
@@ -1559,17 +1564,18 @@ export default function SettingsPage() {
                     <button
                       type="button"
                       onClick={() => updateActiveProfile({ responseFormatB64Json: !activeProfile.responseFormatB64Json }, true)}
-                      disabled={activeProfileLocked}
-                      className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${activeProfile.responseFormatB64Json ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'}`}
+                      disabled={activeProfileLocked || officialImagesApi}
+                      aria-describedby={officialImagesApi ? 'gallery-base64-hint' : undefined}
+                      className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${!officialImagesApi && activeProfile.responseFormatB64Json ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'}`}
                       role="switch"
-                      aria-checked={!!activeProfile.responseFormatB64Json}
+                      aria-checked={!officialImagesApi && !!activeProfile.responseFormatB64Json}
                       aria-label="返回 Base64 图片数据"
                     >
-                      <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${activeProfile.responseFormatB64Json ? 'translate-x-[14px]' : 'translate-x-[2px]'}`} />
+                      <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${!officialImagesApi && activeProfile.responseFormatB64Json ? 'translate-x-[14px]' : 'translate-x-[2px]'}`} />
                     </button>
                   </div>
-                  <div data-selectable-text className="text-xs text-gray-500 dark:text-gray-500">
-                    开启后在请求体中追加 <code className="bg-gray-100 dark:bg-white/[0.06] px-1 py-0.5 rounded">response_format: b64_json</code>，使接口直接返回 Base64 编码的图片数据而非 URL。并非所有服务商和网关都支持此功能。
+                  <div id="gallery-base64-hint" data-selectable-text className="text-xs text-gray-500 dark:text-gray-500">
+                    {officialImagesApi ? 'GPT Image 官方接口默认返回 Base64 图片，无需指定 response_format。' : <>开启后在请求体中追加 <code className="bg-gray-100 dark:bg-white/[0.06] px-1 py-0.5 rounded">response_format: b64_json</code>，使接口直接返回 Base64 编码的图片数据而非 URL。并非所有服务商和网关都支持此功能。</>}
                   </div>
                 </div>
               )}
@@ -1582,17 +1588,18 @@ export default function SettingsPage() {
                     <button
                       type="button"
                       onClick={() => updateActiveProfile({ codexCli: !activeProfile.codexCli }, true)}
-                      disabled={activeProfileLocked}
-                      className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${activeProfile.codexCli ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'}`}
+                      disabled={activeProfileLocked || officialImageGroup}
+                      aria-describedby="gallery-cli-hint"
+                      className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${codexCli ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'}`}
                       role="switch"
-                      aria-checked={activeProfile.codexCli}
+                      aria-checked={codexCli}
                       aria-label="Codex CLI 兼容模式"
                     >
-                      <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${activeProfile.codexCli ? 'translate-x-[14px]' : 'translate-x-[2px]'}`} />
+                      <span className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${codexCli ? 'translate-x-[14px]' : 'translate-x-[2px]'}`} />
                     </button>
                   </div>
-                  <div data-selectable-text className="text-xs text-gray-500 dark:text-gray-500">
-                    {IS_SITE_MODE
+                  <div id="gallery-cli-hint" data-selectable-text className="text-xs text-gray-500 dark:text-gray-500">
+                    {officialImageGroup ? '图片组使用 OpenAI 官方 API 参数，CLI 兼容模式已停用。' : IS_SITE_MODE
                       ? '无论开关状态，本站均按所选目标比例约束整张画布，实际分辨率由模型决定。开启后不发送原生尺寸、质量和格式；关闭后按模型能力发送这些参数，是否执行以返回结果为准。'
                       : '开启：仅用提示词引导构图，不发送精确尺寸、质量和格式，不保证像素尺寸。关闭：按模型能力发送原生参数，不自动拼接构图比例；质量和格式可能被上游调整，请查看结果核对。'}
                     {!IS_SITE_MODE && <>支持通过链接参数导入：<code className="bg-gray-100 dark:bg-white/[0.06] px-1 py-0.5 rounded">codexCli=true</code>。</>}

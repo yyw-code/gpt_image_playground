@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ApiProfile } from '../../types'
 import { fetchSiteKeys, getSiteKeyAccessError, getSiteKeyUnavailableReason, readSiteSessionToken, type SiteKey, type SiteKeyPage } from '../../lib/siteKeys'
 import { IS_SITE_MODE } from '../../lib/siteMode'
+import { useSiteImageKeyLookup } from '../../hooks/useSiteImageKeyLookup'
 
 interface SiteKeyPickerProps {
   profile: ApiProfile
@@ -23,6 +24,7 @@ export default function SiteKeyPicker({ profile, requireImageGeneration = true, 
   const current = result?.connection === connection && result.token === readSiteSessionToken() ? result.data : null
   const availableKeys = current?.items.filter((item) => !getSiteKeyUnavailableReason(item, profile.provider, requireImageGeneration)) ?? []
   const selected = availableKeys.find((item) => item.key === profile.apiKey.trim())
+  const lookupError = useSiteImageKeyLookup(profile, onSelect)
 
   useEffect(() => {
     /** 主站退出或切换账号后清理候选；同源父页面的存储变化会通知工作台 iframe。 */
@@ -102,7 +104,7 @@ export default function SiteKeyPicker({ profile, requireImageGeneration = true, 
         {loading ? '正在获取密钥…' : '获取我的密钥'}
       </button>
       {selected && <p className="text-gray-500">已选择：{selected.name} · {selected.groupName}</p>}
-      {(error || accessError) && <p role="status" className="text-amber-600">{error || accessError}</p>}
+      {(error || accessError || lookupError) && <p role="status" className="text-amber-600">{error || accessError || lookupError}</p>}
       {(!session || error.includes('登录')) && !accessError && <p className="text-gray-500">请先在主站登录，再获取本人密钥。<a href="/login" target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">前往主站登录</a></p>}
       {open && <div className="rounded-xl border border-gray-200 p-3 dark:border-white/[0.1]">
         <div className="mb-2 flex items-center justify-between gap-2"><span>选择个人密钥</span><button type="button" onClick={() => setOpen(false)} className="text-gray-500">收起密钥列表</button></div>

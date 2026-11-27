@@ -1,5 +1,5 @@
 import type { ApiProfile } from '../types'
-import { getSiteConnection, getSiteImageKeyTag, getSiteProfileError } from './siteProfiles'
+import { getSiteConnection, getSiteImageKeyTag, getSiteProfileError, hasOfficialImageGroup } from './siteProfiles'
 import { IS_SITE_MODE } from './siteMode'
 
 export interface SiteKey {
@@ -111,7 +111,7 @@ export async function fetchSiteKeys(profile: ApiProfile, page = 1, signal?: Abor
     if (!Array.isArray(data.items) || typeof data.pages !== 'number' || !Number.isSafeInteger(data.pages) || data.pages < 0) {
       throw new Error('个人密钥列表格式异常，请在主站查看密钥')
     }
-    const verifiedSite = getSiteConnection().baseUrl.replace(/\/$/, '') === 'https://northbytehub.52ym.xyz/v1'
+    const verifiedSite = hasOfficialImageGroup()
     const items: SiteKey[] = data.items.map((value: unknown) => {
       if (!value || typeof value !== 'object') throw new Error('个人密钥列表格式异常')
       const item = value as Record<string, unknown>

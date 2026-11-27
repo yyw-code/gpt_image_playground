@@ -1,19 +1,29 @@
-import { DEFAULT_PARAMS, type AppSettings, type TaskParams } from '../types'
+import { DEFAULT_PARAMS, type ApiProfile, type AppSettings, type TaskParams } from '../types'
 import { getActiveApiProfile, isOpenAICompatibleProvider } from './apiProfiles'
 import { getImageOutputIssues, getImageParameterCapabilities, getSitePixelSizeError, supportsSitePixelSize, usesImageAspectRatio } from './imageModels'
 import { getImageRatioSize, getRequestedImageAspectRatio, normalizeImageAspectRatio, normalizeImageSize, normalizeModelImageSize } from './size'
 import { getGrokAspectRatios, normalizeGrokResolution } from './grokImage'
+import { isSiteOfficialImageProfile, usesCodexCli } from './siteProfiles'
 
 export const DEFAULT_FAL_IMAGE_SIZE = '1360x1024'
 export const MAX_FAL_OUTPUT_IMAGES = 4
 export const MAX_OPENAI_OUTPUT_IMAGES = 10
+
+/** Agent 由工具决定张数；官方图片组保留原生透明选项交给提交校验，本地去背景仅在画廊执行。 */
+export function getAgentImageParams(params: TaskParams, profile: ApiProfile): TaskParams {
+  return {
+    ...params,
+    n: DEFAULT_PARAMS.n,
+    transparent_output: isSiteOfficialImageProfile(profile) && profile.transparentBackgroundMethod === 'api' && params.transparent_output,
+  }
+}
 
 /** 返回单个画廊任务的目标张数上限；与拆分请求的并发数无关。 */
 export function getOutputImageLimitForSettings(settings: AppSettings) {
   return getActiveApiProfile(settings).provider === 'fal' ? MAX_FAL_OUTPUT_IMAGES : MAX_OPENAI_OUTPUT_IMAGES
 }
 
-/** 规范尺寸和数量；本站不再可用的输出选值保留在草稿，由提交校验提示用户明确修正。 */
+/** 根据有效通道规范尺寸与数量；保留本站不再可用的草稿供用户修正。 */
 export function normalizeParamsForSettings(
   params: TaskParams,
   settings: AppSettings,
@@ -47,7 +57,7 @@ export function normalizeParamsForSettings(
     }
   }
 
-  if (isOpenAICompatibleProvider(settings, activeProfile.provider) && activeProfile.codexCli) {
+  if (isOpenAICompatibleProvider(settings, activeProfile.provider) && usesCodexCli(activeProfile)) {
     nextParams.size = normalizeModelImageSize(nextParams.size, 'composition')
   }
 

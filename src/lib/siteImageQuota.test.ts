@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://northbytehub.52ym.xyz/"}
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createDefaultOpenAIProfile } from './apiProfiles'
+import { DEFAULT_PARAMS } from '../types'
+import { createDefaultOpenAIProfile, normalizeSettings } from './apiProfiles'
+import { callImageApi } from './api'
+import { callAgentResponsesApi } from './agentApi'
 import { prepareSiteImageQuota } from './siteImageQuota'
-import { setSiteConnection } from './siteProfiles'
+import { getSiteImageKeyTag, setSiteConnection } from './siteProfiles'
 
 vi.mock('./siteMode', () => ({ IS_SITE_MODE: true }))
 const profile = createDefaultOpenAIProfile({ baseUrl: `${window.location.origin}/v1`, apiKey: 'fixture-owned-image-key' })
@@ -38,6 +42,42 @@ afterEach(() => {
 })
 
 describe('本站 Agent 批次的用户并发', () => {
+  it('账号上限三槽、外部占一槽时画廊和原生 Agent 合计只发送两个生图请求', async () => {
+    const image = { ...profile, model: 'gpt-image-2', siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, profile.apiKey) }
+    serve({ id: 6, concurrency: 3 }, [{ ...selected, current_concurrency: 1 }])
+    const panel = fetchMock.getMockImplementation()!
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const generate = vi.fn(async () => {
+      await gate
+      return Response.json({ data: [{ b64_json: 'YWJj' }], output: [{ type: 'image_generation_call', result: 'YWJj' }] })
+    })
+    fetchMock.mockImplementation((url, init) => init?.method === 'POST' ? generate() : panel(url, init))
+    const settings = normalizeSettings({ profiles: [image], agentApiConfigMode: 'native' })
+    const agent = callAgentResponsesApi({ settings, profile: { ...image, apiMode: 'responses' }, input: 'agent', params: DEFAULT_PARAMS })
+    const gallery = callImageApi({ settings, inputImageDataUrls: [], params: { ...DEFAULT_PARAMS, n: 10 }, prompt: 'cat' })
+    try {
+      await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(2))
+    } finally {
+      release()
+      await Promise.all([agent, gallery])
+    }
+    expect(generate).toHaveBeenCalledTimes(11)
+    expect((await gallery).images).toHaveLength(10)
+  })
+  it('图片组后续任务在主站暂不可用时沿用已核实的硬上限，切换登录后作废', async () => {
+    const tagged = { ...profile, siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, profile.apiKey) }
+    const signal = new AbortController().signal
+    serve({ id: 6, concurrency: 1 }, [selected])
+    const first = await prepareSiteImageQuota(tagged)
+    expect(await first?.read(signal)).toEqual({ maxConcurrency: 1, currentConcurrency: 2 })
+    fetchMock.mockResolvedValue(Response.json({}, { status: 503 }))
+    const fallback = await prepareSiteImageQuota(tagged)
+    expect(fallback?.scope).toBe(first?.scope)
+    expect(await fallback?.read(signal)).toEqual({ maxConcurrency: 1 })
+    window.localStorage.setItem('auth_token', 'fixture-switched-session')
+    expect(await prepareSiteImageQuota(tagged)).toBeUndefined()
+  })
   it('跨页核对密钥归属，并汇总本人所有 Key，包括选中项之后的占用', async () => {
     const rows = Array.from({ length: 105 }, (_, index) => ({ ...other, id: index + 30, key: `fixture-${index}`, current_concurrency: 1 }))
     serve({ id: 6, concurrency: 150 }, [...rows, selected, other])

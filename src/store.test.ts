@@ -1203,6 +1203,42 @@ describe('aspect ratio revised prompt handling', () => {
     expect(store.useStore.getState().setConfirmDialog).not.toHaveBeenCalled()
   })
 
+  it.each([false, true])('图片组历史比例归入 native 的任务保留其请求基准，已有结果=%s', async (hasOutput) => {
+    const site = await import('./lib/siteProfiles')
+    const baseUrl = 'https://northbytehub.52ym.xyz/v1'
+    const official = { ...profile, baseUrl, siteImageKeyTag: site.getSiteImageKeyTag(baseUrl, profile.apiKey) }
+    site.setSiteConnection(official)
+    const source = task({ status: 'error', apiProfileId: official.id, apiProvider: 'openai', apiMode: official.apiMode,
+      apiModel: official.model, apiImageModel: official.imageGenerationModel, imageParameterMode: 'native',
+      params: { ...DEFAULT_PARAMS, n: 2, size: '2016x864', imageAspectRatio: '21:9' }, outputImages: hasOutput ? ['saved'] : [],
+      outputErrors: [{ requestIndex: 1, error: '失败' }] })
+    store.useStore.setState({ settings: normalizeSettings({ profiles: [official] }), tasks: [source] })
+    await store.retryTask(source, 1)
+    expect(callImageApi).not.toHaveBeenCalled()
+    expect(store.useStore.getState().tasks).toEqual([source])
+    expect(store.useStore.getState().showToast).toHaveBeenCalledWith(expect.stringContaining('比例'), 'error')
+  })
+
+  it.each(['images', 'responses'] as const)('图片组 %s 带参考图补图保留已记录的原生像素，仅请求缺失位置', async (apiMode) => {
+    const site = await import('./lib/siteProfiles')
+    const baseUrl = 'https://northbytehub.52ym.xyz/v1'
+    const official = { ...profile, baseUrl, apiMode, model: apiMode === 'images' ? 'gpt-image-2.6-sunburst' : 'gpt-6.1-sol',
+      imageGenerationModel: 'gpt-image-2.6-sunburst', codexCli: true, siteImageKeyTag: site.getSiteImageKeyTag(baseUrl, profile.apiKey) }
+    site.setSiteConnection(official)
+    await putImage({ ...imageA, createdAt: 1, source: 'upload' })
+    const source = task({ apiProfileId: official.id, apiProvider: 'openai', apiMode, apiModel: official.model,
+      apiImageModel: apiMode === 'responses' ? official.imageGenerationModel : undefined, imageParameterMode: 'native',
+      params: { ...DEFAULT_PARAMS, n: 2, size: '3840x2160', sitePixelSize: true }, inputImageIds: [imageA.id],
+      outputImages: ['saved'], outputErrors: [{ requestIndex: 1, error: '失败' }] })
+    store.useStore.setState({ settings: normalizeSettings({ profiles: [official] }), tasks: [source] })
+    vi.mocked(callImageApi).mockResolvedValueOnce({ images: ['data:image/png;base64,3840x2160'] })
+    await store.retryTask(source, 1)
+    await vi.waitFor(() => expect(callImageApi).toHaveBeenCalledOnce())
+    expect(vi.mocked(callImageApi).mock.calls[0][0]).toMatchObject({ inputImageDataUrls: [imageA.dataUrl], params: { size: '3840x2160', n: 1 } })
+    await vi.waitFor(() => expect(store.useStore.getState().tasks[0]?.status).toBe('done'))
+    expect(store.useStore.getState().tasks[0]).toMatchObject({ params: source.params, imageParameterMode: 'native', outputImages: ['saved', expect.any(String)] })
+  })
+
   it.each(['submit', 'regenerate'] as const)('Agent %s 在写入轮次前提示当前图片配置不可用的质量', async (action) => {
     const imageProfile = { ...profile, id: 'image', apiMode: 'images' as const, model: 'gpt-image-2.5-sunburst' }
     const conversation = agentConversation({

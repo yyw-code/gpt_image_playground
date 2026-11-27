@@ -3,13 +3,14 @@ import { buildApiUrl, readClientDevProxyConfig, shouldUseApiProxy } from './devP
 import { appendStreamingFormatHint, createRequestTimeoutError, ImageRequestOutcomeUnknownError, readImageTransport, getApiErrorMessage, getResponsesImageResultBase64, maybeAppendImageToolDroppedHint, maybeAppendStreamingHint, MIME_MAP, normalizeBase64Image, pickActualParams, PROMPT_REWRITE_GUARD_PREFIX } from './imageApiShared'
 import { getImageGenerationModel, getImageRequestParameters, usesImageAspectRatio } from './imageModels'
 import { apiFetch } from './platform'
-import { getSiteProfileError } from './siteProfiles'
+import { getSiteProfileError, isSiteOfficialImageProfile } from './siteProfiles'
 import { normalizeResponsesOutputItems } from './responsesOutputState'
 import { isEventStreamResponse, readJsonServerSentEvents, throwIfAborted } from './serverSentEvents'
 import { appendImageAspectRatioPrompt, getImageAspectRatioInstruction, getRequestedImageAspectRatio } from './size'
 import { IS_SITE_MODE } from './siteMode'
 import { enqueueImageRequest, type ImageQueueQuota } from './imageRequestQueue'
-import { SiteUserConcurrencyError } from './siteUserConcurrency'
+import { SiteImageRateLimitError } from './siteUserConcurrency'
+import { prepareSiteImageQuota } from './siteImageQuota'
 
 export interface AgentApiResultImage {
   toolCallId?: string
@@ -117,7 +118,7 @@ function createHeaders(profile: ApiProfile): Record<string, string> {
   }
 }
 
-/** 按图片模型和通道组装 Agent 工具，避免重新带入界面已禁用的原生参数。 */
+/** 按图片模型和通道组装 Agent 工具，官方图片组的原生透明背景交给工具处理。 */
 function createImageTool(params: TaskParams, profile: ApiProfile, maskDataUrl?: string): Record<string, unknown> {
   const tool: Record<string, unknown> = {
     type: 'image_generation',
@@ -126,6 +127,7 @@ function createImageTool(params: TaskParams, profile: ApiProfile, maskDataUrl?: 
   }
   const imageModel = getImageGenerationModel(profile)
   if (imageModel) tool.model = imageModel
+  if (isSiteOfficialImageProfile(profile) && params.transparent_output && profile.transparentBackgroundMethod === 'api') tool.background = 'transparent'
 
   if (profile.streamImages) {
     tool.partial_images = profile.streamPartialImages ?? DEFAULT_STREAM_PARTIAL_IMAGES
@@ -677,13 +679,15 @@ async function parseAgentStreamResponse(
   return buildAgentResult(payload, mime, streamedText, streamError)
 }
 
-/** 原生 Agent 带图片工具的请求共享图片队列；混合模式纯文本推理不占图片槽位。 */
+/** 原生 Agent 的图片工具按实际发送 Key 共享图片队列和官方图片组的账号额度。 */
 export async function callAgentResponsesApi(opts: Parameters<typeof callAgentResponsesImmediate>[0]): Promise<AgentApiResult> {
   if (!IS_SITE_MODE || opts.profile.provider !== 'openai' || opts.settings.agentApiConfigMode === 'hybrid') return callAgentResponsesImmediate(opts)
-  return enqueueImageRequest(() => callAgentResponsesImmediate(opts), { signal: opts.signal })
+  const officialImageGroup = isSiteOfficialImageProfile(opts.profile)
+  const accountQuota = officialImageGroup ? await prepareSiteImageQuota(opts.profile, opts.signal) : undefined
+  return enqueueImageRequest(() => callAgentResponsesImmediate(opts), { officialImageGroup, accountQuota, signal: opts.signal })
 }
 
-/** 实际发送 Agent 对话与工具调用，获得槽位后开始超时；发送前校验本站连接。 */
+/** 发送 Agent 对话与工具调用，获得槽位后开始超时；官方图片组的临时限流通知共享队列。 */
 async function callAgentResponsesImmediate(opts: {
   settings: AppSettings
   profile: ApiProfile
@@ -731,13 +735,14 @@ async function callAgentResponsesImmediate(opts: {
       signal: controller.signal,
     })
 
+    const officialImageGroup = isSiteOfficialImageProfile(profile) && settings.agentApiConfigMode !== 'hybrid'
     if (!response.ok) {
-      const errorMessage = await getApiErrorMessage(response)
+      const errorMessage = await getApiErrorMessage(response, officialImageGroup ? controller.signal : undefined, officialImageGroup)
       throw new Error(maybeAppendStreamingHint(errorMessage, response.status, profile.streamImages))
     }
 
     if (isEventStreamResponse(response)) {
-      return await parseAgentStreamResponse(response, mime, controller.signal, signal, opts)
+      return await parseAgentStreamResponse(response, mime, controller.signal, signal, opts, undefined, officialImageGroup ? controller.signal : undefined)
     }
 
     const rawPayload = await response.json() as unknown
@@ -822,17 +827,18 @@ export interface BatchImageCallResult {
 }
 
 /**
- * 使用 Responses API 生成一张批量图片；本站执行前确认任务状态，用户槽未受理时交回批次队列。
+ * 使用 Responses API 生成一张批量图片；官方组与同账号画廊共用容量，用户槽未受理时交回队列。
  */
 export async function callBatchImageSingle(opts: Parameters<typeof callBatchImageSingleImmediate>[0]): Promise<BatchImageCallResult> {
   if (!IS_SITE_MODE || opts.profile.provider !== 'openai') return callBatchImageSingleImmediate(opts)
   return enqueueImageRequest(() => callBatchImageSingleImmediate(opts), {
+    officialImageGroup: isSiteOfficialImageProfile(opts.profile),
     agentBatch: true, accountQuota: opts.accountQuota, beforeStart: opts.beforeStart, signal: opts.signal,
     isCancelled: opts.isCancelled, onState: opts.onRequestState, isSuccessful: (result) => Boolean(result.image),
   })
 }
 
-/** 向一个批次槽提交一次生图；已保存成图可结束读取，旧式通知回调继续接收整条响应。 */
+/** 向批次槽提交一次生图；已保存成图可结束读取，图片组限流交由队列处理。 */
 async function callBatchImageSingleImmediate(opts: {
   profile: ApiProfile
   params: TaskParams
@@ -931,7 +937,7 @@ async function callBatchImageSingleImmediate(opts: {
     }), userSlotSignal, signal)
 
     if (!response.ok) {
-      const errorMsg = await getApiErrorMessage(response, userSlotSignal)
+      const errorMsg = await getApiErrorMessage(response, userSlotSignal, isSiteOfficialImageProfile(profile))
       return { batchItemId, image: null, error: maybeAppendStreamingHint(maybeAppendImageToolDroppedHint(errorMsg), response.status, profile.streamImages) }
     }
 
@@ -971,7 +977,7 @@ async function callBatchImageSingleImmediate(opts: {
     if (controller.signal.aborted) {
       return { batchItemId, image: null, error: createRequestTimeoutError(profile.timeout).message, ...(userSlotSignal ? { resultUnknown: true } : {}) }
     }
-    if (err instanceof SiteUserConcurrencyError) throw err
+    if (err instanceof SiteImageRateLimitError) throw err
     if (err instanceof ImageRequestOutcomeUnknownError) return { batchItemId, image: null, error: err.message, resultUnknown: true }
     return { batchItemId, image: null, error: err instanceof Error ? err.message : String(err) }
   } finally {

@@ -10,7 +10,7 @@ import { getImageOutputIssues, getImageParameterCapabilities, usesImageAspectRat
 import { getOutputImageLimitForSettings } from '../lib/paramCompatibility'
 import { getTaskPromptText } from '../lib/promptImageMentions'
 import { getRequestedImageAspectRatio } from '../lib/size'
-import { isSiteApiProfile } from '../lib/siteProfiles'
+import { isSiteApiProfile, usesCodexCli } from '../lib/siteProfiles'
 import { IS_SITE_MODE } from '../lib/siteMode'
 import { isPresetConfigOnlyEnabled, isPresetConfigParamsLocked, isPresetProfile } from '../lib/presetConfig'
 import { useCloseOnEscape } from '../hooks/useCloseOnEscape'
@@ -28,7 +28,7 @@ export default function ImageRegenerationModal() {
   return draft ? <RegenerationEditor initialDraft={draft} /> : null
 }
 
-/** 直接编辑单图或批量生成要求，复用尺寸选择器、参数能力和现有请求队列。 */
+/** 直接编辑单图或批量生成要求，按实际分组能力选择尺寸与输出参数并使用现有请求队列。 */
 function RegenerationEditor({ initialDraft }: { initialDraft: ImageRegenerationDraft }) {
   const draft = useStore((state) => state.imageRegeneration)!
   const tasks = useStore((state) => state.tasks)
@@ -74,6 +74,7 @@ function RegenerationEditor({ initialDraft }: { initialDraft: ImageRegenerationD
   const ratioOnly = profile ? usesImageAspectRatio(profile, galleryTextToImage) : false
   const pixelError = profile && getSitePixelSizeError(params, profile, galleryTextToImage)
   const outputIssues = profile ? Object.values(getImageOutputIssues(params, profile)) : []
+  const invalidDraftParams = Boolean(pixelError || draft.params && outputIssues.length)
   // 总数和所有来源通道共同约束数量，预览切换不能绕过另一张源图的限制。
   const countLimit = Math.min(Math.floor(10 / Math.max(1, draft.targets.length)), ...draft.targets.map((target) => {
     const task = tasks.find((task) => task.id === target.taskId)
@@ -158,9 +159,9 @@ function RegenerationEditor({ initialDraft }: { initialDraft: ImageRegenerationD
     })
   }
 
-  /** 数量无效时不提交；两种操作唯一确定提示词组合：修改只用本次要求，重生成沿用原要求并追加输入；store 校验失败时保留草稿。 */
+  /** 先核验数量、像素及已选输出参数，再按编辑或重生成模式提交；失败后保留草稿。 */
   async function submit() {
-    if (submittingRef.current || countError) return
+    if (submittingRef.current || countError || invalidDraftParams) return
     submittingRef.current = true
     setSubmitting(true)
     setError('')
@@ -253,7 +254,10 @@ function RegenerationEditor({ initialDraft }: { initialDraft: ImageRegenerationD
                   <div>构图复杂度<Select ariaLabel="重生成构图复杂度" disabled={paramsDisabled || !capabilities?.complexity} value={params.complexity ?? ''} onChange={(value: TaskParams['complexity'] | '') => { if (capabilities?.complexity) updateParams({ complexity: value || undefined }) }} className={`${FIELD_CLASS} mt-1`} options={['', 'low', 'medium', 'high'].map((value) => ({ value, label: value || '接口默认' }))} /></div>
                   <div>内容审核<Select ariaLabel="重生成内容审核" disabled={paramsDisabled || !capabilities?.moderation} value={params.moderation} onChange={(value: TaskParams['moderation']) => { if (capabilities?.moderation) updateParams({ moderation: value }) }} className={`${FIELD_CLASS} mt-1`} options={['auto', 'low'].map((value) => ({ value, label: value }))} /></div>
                   <label className="col-span-2"><input type="checkbox" checked={params.transparent_output} disabled={!transparentOutputAvailable} onChange={(event) => { if (transparentOutputAvailable) updateParams({ transparent_output: event.target.checked }) }} className="mr-2" />{profile?.transparentBackgroundMethod === 'local' ? '本地去背景' : '透明背景'}</label>
-                  <p className="col-span-2 leading-5">{capabilities?.outputReason}；PNG 不支持压缩率参数。</p>
+                  {capabilities && !capabilities.complexity && <p className="col-span-2 leading-5">当前图片模型或接口不支持构图复杂度。</p>}
+                  {params.output_format === 'png' && <p className="col-span-2 leading-5">PNG 不支持压缩率参数。</p>}
+                  {params.output_format === 'jpeg' && <p className="col-span-2 leading-5">JPEG 不支持透明背景。</p>}
+                  {capabilities && !capabilities.nativeOutput && <p className="col-span-2 leading-5">{capabilities.outputReason}</p>}
                 </div></details>
               </fieldset>
               {pixelError && <p role="alert" className="mt-2 text-xs text-amber-600">{pixelError}</p>}
@@ -266,10 +270,10 @@ function RegenerationEditor({ initialDraft }: { initialDraft: ImageRegenerationD
         </div>
         <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 px-5 py-4 dark:border-white/[0.08] sm:px-6">
           <p aria-live="polite" className="text-xs text-gray-500">{submitting && batchProgress ? `已开始 ${batchProgress.started} / ${batchProgress.total}，已完成 ${batchProgress.finished}` : countError ? '请先设置有效的生成数量' : `${draft.targets.length} 张源图 × ${draft.count} 张结果，共生成 ${draft.targets.length * draft.count} 张`}</p>
-          <div className="ml-auto flex gap-2">{submitting && batchProgress ? <button onClick={() => stopBatchPrompts()} className={`${BUTTON_CLASS} bg-red-50 text-red-500 dark:bg-red-500/10`}>停止剩余提交</button> : <button disabled={submitting} onClick={close} className={`${BUTTON_CLASS} bg-gray-100 text-gray-600 dark:bg-white/[0.06] dark:text-gray-300`}>取消</button>}<button disabled={submitting || Boolean(countError) || !draft.targets.length || !profile || outputIssues.length > 0 && Boolean(draft.params)} onClick={() => { void submit() }} className={`${BUTTON_CLASS} bg-blue-500 px-4 text-white hover:bg-blue-600`}>{submitting ? '生成中…' : batch && !countError ? `生成 ${draft.targets.length * draft.count} 张新图` : '生成新版本'}</button></div>
+          <div className="ml-auto flex gap-2">{submitting && batchProgress ? <button onClick={() => stopBatchPrompts()} className={`${BUTTON_CLASS} bg-red-50 text-red-500 dark:bg-red-500/10`}>停止剩余提交</button> : <button disabled={submitting} onClick={close} className={`${BUTTON_CLASS} bg-gray-100 text-gray-600 dark:bg-white/[0.06] dark:text-gray-300`}>取消</button>}<button disabled={submitting || Boolean(countError) || !draft.targets.length || !profile || invalidDraftParams} onClick={() => { void submit() }} className={`${BUTTON_CLASS} bg-blue-500 px-4 text-white hover:bg-blue-600`}>{submitting ? '生成中…' : batch && !countError ? `生成 ${draft.targets.length * draft.count} 张新图` : '生成新版本'}</button></div>
         </footer>
       </div>
     </div>
-    {showSizePicker && profile && <div className="fixed inset-0 z-[75]"><SizePickerModal currentSize={params.size} imageAspectRatio={params.imageAspectRatio} ratioOnly={ratioOnly} sizeMode={capabilities?.sizeMode} codexCli={profile.codexCli} grokModel={profile.provider === 'grok' ? profile.model : ''} grokResolution={params.resolution} grokAspectRatio={params.aspect_ratio} onGrokSelect={(patch) => { updateParams({ ...patch, sitePixelSize: undefined }); setShowSizePicker(false) }} onSelect={(size, imageAspectRatio) => { updateParams({ size, imageAspectRatio, sitePixelSize: size !== 'auto' && supportsSitePixelSize(profile, galleryTextToImage) ? true : undefined }); setShowSizePicker(false) }} onClose={() => setShowSizePicker(false)} /></div>}
+    {showSizePicker && profile && <div className="fixed inset-0 z-[75]"><SizePickerModal currentSize={params.size} imageAspectRatio={params.imageAspectRatio} ratioOnly={ratioOnly} sizeMode={capabilities?.sizeMode} codexCli={usesCodexCli(profile)} grokModel={profile.provider === 'grok' ? profile.model : ''} grokResolution={params.resolution} grokAspectRatio={params.aspect_ratio} onGrokSelect={(patch) => { updateParams({ ...patch, sitePixelSize: undefined }); setShowSizePicker(false) }} onSelect={(size, imageAspectRatio) => { updateParams({ size, imageAspectRatio, sitePixelSize: size !== 'auto' && supportsSitePixelSize(profile, galleryTextToImage) ? true : undefined }); setShowSizePicker(false) }} onClose={() => setShowSizePicker(false)} /></div>}
   </>
 }

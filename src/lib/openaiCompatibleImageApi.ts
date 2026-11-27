@@ -2,7 +2,7 @@ import { DEFAULT_STREAM_PARTIAL_IMAGES, type ApiProfile, type CustomProviderDefi
 import { dataUrlToBlob, imageDataUrlToPngBlob, maskDataUrlToPngBlob } from './canvasImage'
 import { normalizeGrokImageResult } from './grokImage'
 import { buildApiUrl, readClientDevProxyConfig, shouldUseApiProxy } from './devProxy'
-import { getSiteProfileError } from './siteProfiles'
+import { getSiteProfileError, isSiteOfficialImageProfile, usesCodexCli } from './siteProfiles'
 import {
   assertImageInputPayloadSize,
   assertMaskEditFileSize,
@@ -523,24 +523,24 @@ export async function callOpenAICompatibleImageApi(opts: CallApiOptions, profile
     : callImagesApi(opts, profile)
 }
 
-/** 本站、Codex 和流式多图使用独立单图请求，并在全部结束后合并成功结果与失败信息。 */
+/** 本站、有效 CLI 兼容模式及流式多图使用独立单图请求，合并成功结果与失败信息。 */
 async function callImagesApi(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const n = opts.params.n > 0 ? opts.params.n : 1
-  if (n > 1 && (profile.codexCli || profile.streamImages || IS_SITE_MODE && profile.provider === 'openai')) {
+  if (n > 1 && (usesCodexCli(profile) || profile.streamImages || IS_SITE_MODE && profile.provider === 'openai')) {
     return callImagesApiConcurrent(opts, profile, n)
   }
 
   return callOpenAIImageSingle(opts, profile)
 }
 
-/** 拆分目标张数，本站请求由共享队列执行；保留每个输出位置的错误。 */
+/** 在共享队列拆分目标张数；保留每个位置的错误及官方图片组选择的质量。 */
 async function callImagesApiConcurrent(opts: CallApiOptions, profile: ApiProfile, n: number): Promise<CallApiResult> {
   const singleOpts = {
     ...opts,
     params: {
       ...opts.params,
       n: 1,
-      ...(profile.codexCli ? { quality: 'auto' as const } : {}),
+      ...(usesCodexCli(profile) ? { quality: 'auto' as const } : {}),
     },
   }
   const results = await Promise.allSettled(
@@ -559,7 +559,7 @@ async function callImagesApiConcurrent(opts: CallApiOptions, profile: ApiProfile
   return mergeConcurrentApiResults(results)
 }
 
-/** 调度一次 Images 或 Responses 生图；批次项在槽内等待最终图写盘，兼容流式和整包返回。 */
+/** 调度一次 Images 或 Responses 生图；官方图片组共享账号槽，批次项在槽内等待最终图写盘。 */
 async function callOpenAIImageSingle(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const request = profile.apiMode === 'responses' ? callResponsesImageApiImmediate : callImagesApiImmediate
   const commit = opts.commitBatchResult
@@ -579,6 +579,7 @@ async function callOpenAIImageSingle(opts: CallApiOptions, profile: ApiProfile):
   }
   if (!IS_SITE_MODE || profile.provider !== 'openai') return run()
   return enqueueImageRequest(run, {
+    officialImageGroup: isSiteOfficialImageProfile(profile),
     agentBatch: opts.agentBatch,
     accountQuota: opts.accountQuota,
     beforeStart: opts.beforeStart,
@@ -596,13 +597,13 @@ function forwardRequestAbort(controller: AbortController, signal?: AbortSignal) 
   return () => signal?.removeEventListener('abort', abort)
 }
 
-/** 获得槽位后提交 Images 请求；转发主动停止，仅为本站 Agent 批次识别用户并发拒绝。 */
+/** 获得槽位后提交生成或编辑请求，官方图片组按原生协议传参并使用默认 Base64 返回。 */
 async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const { prompt: originalPrompt, params, inputImageDataUrls } = opts
   const aspectPrompt = usesImageAspectRatio(profile, opts.galleryTextToImage)
     ? appendImageAspectRatioPrompt(originalPrompt, params.size, getRequestedImageAspectRatio(params))
     : originalPrompt
-  const prompt = profile.codexCli && !opts.settings.allowPromptRewrite
+  const prompt = usesCodexCli(profile) && !opts.settings.allowPromptRewrite
     ? `${PROMPT_REWRITE_GUARD_PREFIX}\n${aspectPrompt}`
     : aspectPrompt
   const isEdit = inputImageDataUrls.length > 0
@@ -614,7 +615,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
 
   const controller = new AbortController()
   const detachAbort = forwardRequestAbort(controller, opts.signal)
-  const userSlotSignal = IS_SITE_MODE && opts.agentBatch && profile.provider === 'openai' ? controller.signal : undefined
+  const userSlotSignal = IS_SITE_MODE && (opts.agentBatch || isSiteOfficialImageProfile(profile)) && profile.provider === 'openai' ? controller.signal : undefined
   const timeoutId = setTimeout(() => controller.abort(createRequestTimeoutError(profile.timeout)), profile.timeout * 1000)
 
   try {
@@ -634,7 +635,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
       if (params.n > 1) {
         formData.append('n', String(params.n))
       }
-      if (profile.responseFormatB64Json) {
+      if (profile.responseFormatB64Json && !isSiteOfficialImageProfile(profile)) {
         formData.append('response_format', 'b64_json')
       }
       if (profile.streamImages) {
@@ -691,7 +692,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
       if (params.n > 1) {
         body.n = params.n
       }
-      if (profile.responseFormatB64Json) {
+      if (profile.responseFormatB64Json && !isSiteOfficialImageProfile(profile)) {
         body.response_format = 'b64_json'
       }
       if (profile.streamImages) {
@@ -712,7 +713,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
     }
 
     if (!response.ok) {
-      const errorMessage = await getApiErrorMessage(response, userSlotSignal)
+      const errorMessage = await getApiErrorMessage(response, userSlotSignal, isSiteOfficialImageProfile(profile))
       throw new Error(maybeAppendStreamingHint(errorMessage, response.status, profile.streamImages))
     }
 
@@ -1140,7 +1141,7 @@ async function callResponsesImageApi(opts: CallApiOptions, profile: ApiProfile):
   return mergeConcurrentApiResults(results)
 }
 
-/** 提交 Responses 图片工具，保留目标比例并传递超时或主动停止，本站批量的用户槽拒绝交回队列。 */
+/** 提交 Responses 图片工具，保留目标比例并传递超时或主动停止；本站图片组的临时限流交回队列。 */
 async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const { prompt, params, inputImageDataUrls } = opts
   const requestPrompt = usesImageAspectRatio(profile)
@@ -1152,7 +1153,7 @@ async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: Api
   const requestHeaders = createRequestHeaders(profile)
   const controller = new AbortController()
   const detachAbort = forwardRequestAbort(controller, opts.signal)
-  const userSlotSignal = IS_SITE_MODE && opts.agentBatch && profile.provider === 'openai' ? controller.signal : undefined
+  const userSlotSignal = IS_SITE_MODE && (opts.agentBatch || isSiteOfficialImageProfile(profile)) && profile.provider === 'openai' ? controller.signal : undefined
   const timeoutId = setTimeout(() => controller.abort(createRequestTimeoutError(profile.timeout)), profile.timeout * 1000)
 
   try {
@@ -1189,7 +1190,7 @@ async function callResponsesImageApiImmediate(opts: CallApiOptions, profile: Api
     }), userSlotSignal, opts.signal)
 
     if (!response.ok) {
-      const errorMessage = await getApiErrorMessage(response, userSlotSignal)
+      const errorMessage = await getApiErrorMessage(response, userSlotSignal, isSiteOfficialImageProfile(profile))
       throw new Error(maybeAppendStreamingHint(maybeAppendImageToolDroppedHint(errorMessage), response.status, profile.streamImages))
     }
 

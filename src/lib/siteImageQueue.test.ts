@@ -3,7 +3,7 @@ import { DEFAULT_PARAMS } from '../types'
 import { createDefaultOpenAIProfile, normalizeSettings } from './apiProfiles'
 import { callImageApi } from './api'
 import { callAgentResponsesApi, callBatchImageSingle } from './agentApi'
-import { setSiteConnection } from './siteProfiles'
+import { getSiteImageKeyTag, setSiteConnection } from './siteProfiles'
 import { enqueueImageRequest } from './imageRequestQueue'
 
 vi.mock('./siteMode', () => ({ IS_SITE_MODE: true }))
@@ -23,6 +23,30 @@ let occupied: Promise<void>[] = []
 beforeEach(() => {
   const gate = new Promise<void>((resolve) => { releaseOccupied = resolve })
   occupied = Array.from({ length: 9 }, () => enqueueImageRequest(() => gate))
+})
+
+it('无法取得主站额度时图片组画廊十张与 Agent 原生图共用两槽，取消等待项不发送', async () => {
+  releaseOccupied()
+  await Promise.all(occupied)
+  const siteUrl = 'https://northbytehub.52ym.xyz/v1'
+  const image = { ...profile, baseUrl: siteUrl, siteImageKeyTag: getSiteImageKeyTag(siteUrl, profile.apiKey) }
+  setSiteConnection(image)
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => { await gate; return response() })
+  const settings = normalizeSettings({ profiles: [image], agentApiConfigMode: 'native' })
+  const agent = callAgentResponsesApi({ profile: { ...image, apiMode: 'responses' }, params: DEFAULT_PARAMS, input: 'agent', settings })
+  const cancelled = new AbortController()
+  const gallery = callImageApi({ settings, inputImageDataUrls: [], prompt: 'cat', params: { ...DEFAULT_PARAMS, n: 10 }, signal: cancelled.signal })
+  try {
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    cancelled.abort()
+  } finally {
+    release()
+    await Promise.allSettled([agent, gallery])
+    setSiteConnection(profile)
+  }
+  expect(fetchMock).toHaveBeenCalledTimes(2)
 })
 
 it.each(['原生 Responses', '混合 Images', '混合 Responses'] as const)('%s 只有用户槽明确拒绝才等待并再次发出同一请求', async (route) => {

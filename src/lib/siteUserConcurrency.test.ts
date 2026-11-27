@@ -8,6 +8,14 @@ const error = { type: 'rate_limit_error', code: 'gateway_concurrency_limit', mes
 const signal = new AbortController().signal
 
 describe('本站 Agent 批量图片的网关拒绝', () => {
+  it.each([429, 503])('图片组根据临时 HTTP %s 的 Retry-After 暂缓后续任务', async (status) => {
+    const headers = { 'Retry-After': '7' }
+    const code = status === 429 ? 'rate_limit_exceeded' : 'server_is_overloaded'
+    await expect(getApiErrorMessage(Response.json({ error: { code, message: '稍后再试' } }, { status, headers }), signal, true))
+      .rejects.toMatchObject({ name: 'SiteImageRateLimitError', retryAfterMs: 7000 })
+    await expect(getApiErrorMessage(Response.json({ error: { code: 'insufficient_quota', message: '额度不足' } }, { status, headers }), signal, true))
+      .resolves.toBe('额度不足')
+  })
   it.each([error, { type: error.type, message }])('识别真实 429 的用户槽错误并读取 Retry-After', async (detail) => {
     const response = Response.json({ error: detail }, { status: 429, headers: { 'Retry-After': '2' } })
     await expect(getApiErrorMessage(response, signal)).rejects.toMatchObject({ name: 'SiteUserConcurrencyError', retryAfterMs: 2000 })

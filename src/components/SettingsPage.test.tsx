@@ -9,6 +9,7 @@ import { callImageApi } from '../lib/api'
 import * as imageApi from '../lib/api'
 import { createDefaultOpenAIProfile, normalizeSettings } from '../lib/apiProfiles'
 import { enforcePresetConfigPolicy, setPresetConfig } from '../lib/presetConfig'
+import { getSiteImageKeyTag } from '../lib/siteProfiles'
 
 const mocks = vi.hoisted(() => ({
   siteMode: { IS_SITE_MODE: true },
@@ -85,6 +86,26 @@ function chooseProvider(container: HTMLElement, label: string) {
 }
 
 describe('配置页的生图类型选择', () => {
+  it('图片组旧 CLI 开关显示禁用和原因，更换普通密钥后恢复原选择', () => {
+    const official = { ...site, baseUrl: 'https://northbytehub.52ym.xyz/v1', model: 'gpt-image-2.6-sunburst', apiKey: 'group-key', codexCli: true }
+    setPresetConfig({ customProviders: [], profiles: [official] })
+    mocks.state.settings = normalizeSettings({ profiles: [{ ...official, siteImageKeyTag: getSiteImageKeyTag(official.baseUrl, official.apiKey) }] })
+    const container = renderSettings()
+    const toggle = container.querySelector<HTMLButtonElement>('[aria-label="Codex CLI 兼容模式"]')!
+    expect(toggle.disabled).toBe(true)
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(container.textContent).toContain('图片组使用 OpenAI 官方 API 参数')
+    expect(container.textContent).not.toContain('仅开放 PNG')
+    act(() => toggle.click())
+    const input = container.querySelector<HTMLInputElement>('input[type="password"]')!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'other-key')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(toggle.disabled).toBe(false)
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+  })
+
   it('本站 CLI 开关说明与目标比例生成逻辑一致', () => {
     const container = renderSettings()
     expect(container.textContent).toContain('无论开关状态，本站均按所选目标比例约束整张画布')

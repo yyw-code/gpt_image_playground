@@ -4,16 +4,21 @@ import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDefaultOpenAIProfile, normalizeSettings } from '../../lib/apiProfiles'
+import { getSiteImageKeyTag, setSiteConnection } from '../../lib/siteProfiles'
 import type { AppSettings } from '../../types'
 import AgentSettingsTab from './AgentSettingsTab'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 let root: ReturnType<typeof createRoot> | null = null
+const siteMode = vi.hoisted(() => ({ IS_SITE_MODE: false }))
+vi.mock('../../lib/siteMode', () => siteMode)
 
 afterEach(() => {
   act(() => root?.unmount())
   root = null
   document.body.replaceChildren()
+  siteMode.IS_SITE_MODE = false
+  setSiteConnection()
 })
 
 /** 使用真实设置组件和状态，验证 Agent 配置的编辑、新建、复制和选择隔离。 */
@@ -46,6 +51,25 @@ function fill(input: HTMLInputElement, value: string) {
 }
 
 describe('Agent 独立配置', () => {
+  it('图片组的 Agent 图片配置禁用旧 CLI 与 Base64 请求开关，换 Key 后恢复', () => {
+    siteMode.IS_SITE_MODE = true
+    const profile = createDefaultOpenAIProfile({ id: 'image', name: '图像配置', baseUrl: 'https://northbytehub.52ym.xyz/v1', apiKey: 'fixture', apiMode: 'images', codexCli: true, responseFormatB64Json: true })
+    profile.siteImageKeyTag = getSiteImageKeyTag(profile.baseUrl, profile.apiKey)
+    setSiteConnection(profile)
+    const p = renderAgentSettings(true, { agentProfiles: [profile] })
+    act(() => p.container.querySelector<HTMLButtonElement>('[aria-label="编辑 Agent 图片配置「图像配置」"]')!.click())
+    const checkboxes = [...p.container.querySelectorAll('label')].filter((label) => ['Codex CLI 兼容模式', '请求 Base64 图片响应'].includes(label.textContent ?? '')).map((label) => label.querySelector('input')!)
+    expect(checkboxes).toHaveLength(2)
+    for (const input of checkboxes) {
+      expect(input.disabled).toBe(true)
+      act(() => input.click())
+      expect(input.checked).toBe(false)
+    }
+    expect(p.container.textContent).toContain('图片组使用 OpenAI 官方 API 参数')
+    fill(p.container.querySelector<HTMLInputElement>('[aria-label="Agent 图片 API Key"]')!, 'ordinary')
+    for (const input of checkboxes) expect(input).toMatchObject({ disabled: false, checked: true })
+  })
+
   it('图片配置的生图类型简化为 ChatGPT 和 Grok', () => {
     const p = renderAgentSettings(true)
     act(() => p.container.querySelector<HTMLButtonElement>('[aria-label="编辑 Agent 图片配置「图像配置」"]')!.click())

@@ -4,14 +4,15 @@ import { callOpenAICompatibleImageApi } from './openaiCompatibleImageApi'
 import type { CallApiOptions, CallApiResult } from './imageApiShared'
 import { getGrokImageInputError } from './grokImage'
 import { normalizeParamsForSettings } from './paramCompatibility'
-import { getSiteProfileError } from './siteProfiles'
+import { getSiteProfileError, isSiteOfficialImageProfile } from './siteProfiles'
+import { prepareSiteImageQuota } from './siteImageQuota'
 import { getImageParameterCapabilities, getSitePixelSizeError } from './imageModels'
 import { getBase64ImageFormat, normalizeBase64Image } from './imageApiShared'
 
 export type { CallApiOptions, CallApiResult } from './imageApiShared'
 export { normalizeBaseUrl } from './devProxy'
 
-/** 校验连接与供应商限制，统一落盘回调和最终返回的格式、张数。 */
+/** 校验连接与供应商限制，图片组按任务读取一次账号额度，统一落盘回调和最终返回的格式、张数。 */
 export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult> {
   const profile = getActiveApiProfile(opts.settings)
   const siteError = getSiteProfileError(profile)
@@ -30,6 +31,8 @@ export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult>
   const commitBatchResult = opts.commitBatchResult
   const result = await callOpenAICompatibleImageApi({
     ...opts,
+    accountQuota: !opts.agentBatch && !opts.accountQuota && isSiteOfficialImageProfile(profile)
+      ? await prepareSiteImageQuota(profile, opts.signal) : opts.accountQuota,
     galleryTextToImage,
     params,
     commitBatchResult: opts.agentBatch && params.n === 1 && profile.provider === 'openai' && commitBatchResult

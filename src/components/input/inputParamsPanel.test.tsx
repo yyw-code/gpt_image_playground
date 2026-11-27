@@ -68,16 +68,20 @@ describe('参数能力展示', () => {
     }
   })
 
-  it('图片组进入纯文生图时打开尺寸入口，加参考图后保留原像素并给出修正提示', () => {
+  it('图片组 2.6 在旧 CLI 设置下支持文生图与编辑的原生参数，换组后保留旧尺寸并提示修正', () => {
     const value = props('openai')
-    value.activeProfile = { ...value.activeProfile, baseUrl: 'https://site.example/v1', model: 'gpt-image-2', apiKey: 'fixture', streamImages: false }
-    value.activeProfile.siteImageKeyTag = getSiteImageKeyTag(value.activeProfile.baseUrl, value.activeProfile.apiKey)
+    value.activeProfile = { ...value.activeProfile, baseUrl: 'https://northbytehub.52ym.xyz/v1', apiMode: 'images', model: 'gpt-image-2.6-sunburst', apiKey: 'fixture', codexCli: true }
+    const tag = getSiteImageKeyTag(value.activeProfile.baseUrl, value.activeProfile.apiKey)
     setSiteConnection(value.activeProfile)
     value.params = { ...DEFAULT_PARAMS, size: '2800x2000', sitePixelSize: true }
-    for (const galleryTextToImage of [true, false, true]) {
-      const page = markup({ ...value, galleryTextToImage })
-      expect(page.textContent?.includes('原生模式通过接口参数发送尺寸')).toBe(galleryTextToImage)
-      expect(page.textContent?.includes('当前路径不支持已选尺寸 2800x2000')).toBe(!galleryTextToImage)
+    for (const siteImageKeyTag of [tag, undefined, tag]) {
+      for (const galleryTextToImage of [true, false]) {
+        const page = markup({ ...value, activeProfile: { ...value.activeProfile, siteImageKeyTag }, galleryTextToImage })
+        expect(page.textContent?.includes('原生模式通过接口参数发送尺寸')).toBe(Boolean(siteImageKeyTag))
+        expect(page.textContent?.includes('当前路径不支持已选尺寸 2800x2000')).toBe(!siteImageKeyTag)
+        expect(control(page, '构图复杂度').disabled).toBe(!siteImageKeyTag)
+        expect(control(page, '质量').querySelector<HTMLOptionElement>('option[value="xhigh"]')?.disabled).toBe(!siteImageKeyTag)
+      }
     }
   })
 

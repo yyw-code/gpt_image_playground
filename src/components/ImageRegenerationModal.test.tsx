@@ -4,8 +4,10 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS, type TaskRecord } from '../types'
 import { createDefaultFalProfile, createDefaultOpenAIProfile, DEFAULT_SETTINGS } from '../lib/apiProfiles'
+import { getSiteImageKeyTag, setSiteConnection } from '../lib/siteProfiles'
 
-const mocks = vi.hoisted(() => ({ state: {} as Record<string, unknown> }))
+const mocks = vi.hoisted(() => ({ state: {} as Record<string, unknown>, siteMode: { IS_SITE_MODE: false } }))
+vi.mock('../lib/siteMode', () => mocks.siteMode)
 vi.mock('../store', () => ({
   useStore: Object.assign((selector: (state: Record<string, unknown>) => unknown) => selector(mocks.state), { getState: () => mocks.state }),
   getTaskApiProfile: (_settings: unknown, task: TaskRecord) => (mocks.state.settings as typeof DEFAULT_SETTINGS).profiles.find((profile) => profile.id === task.apiProfileId) ?? (mocks.state.settings as typeof DEFAULT_SETTINGS).profiles[0],
@@ -28,12 +30,13 @@ async function renderModal(batch = false, count = 1, sourceCount = batch ? 2 : 1
 }
 
 beforeEach(() => {
+  mocks.siteMode.IS_SITE_MODE = false
   vi.clearAllMocks()
   const profile = createDefaultOpenAIProfile({ id: 'profile', codexCli: false })
   mocks.state = { settings: { ...DEFAULT_SETTINGS, profiles: [profile], agentProfiles: [] }, tasks: [{ id: 'source', prompt: '原提示词', params: { ...DEFAULT_PARAMS, n: 2 }, inputImageIds: [], outputImages: ['a', 'b'], status: 'done', createdAt: 1 }], batchProgress: null, sketchBoard: null, setSketchBoard: vi.fn(), setDetailTaskId: vi.fn(), setConfirmDialog: vi.fn(), showToast: vi.fn() }
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
 })
-afterEach(() => { act(() => root.unmount()); document.body.replaceChildren() })
+afterEach(() => { act(() => root.unmount()); document.body.replaceChildren(); setSiteConnection() })
 
 it('批量入口保留画板按钮，禁用并说明原因，数量按源图计算', async () => {
   await renderModal(true)
@@ -66,6 +69,31 @@ it('按原输入重跑禁用画板，切回图片修改后恢复', async () => {
   expect(mode('画板标注').disabled).toBe(true)
   await act(async () => mode('修改这张图').click())
   expect(mode('画板标注').disabled).toBe(false)
+})
+
+it('图片组旧 CLI 配置在编辑输出仍可选择 2K 并写入像素草稿', async () => {
+  mocks.siteMode.IS_SITE_MODE = true
+  const profile = (mocks.state.settings as typeof DEFAULT_SETTINGS).profiles[0]
+  Object.assign(profile, { baseUrl: 'https://northbytehub.52ym.xyz/v1', apiKey: 'fixture-edit', model: 'gpt-image-2.6-sunburst', codexCli: true, apiMode: 'images' })
+  profile.siteImageKeyTag = getSiteImageKeyTag(profile.baseUrl, profile.apiKey)
+  ;(mocks.state.settings as typeof DEFAULT_SETTINGS).profiles.push({ ...profile, id: 'ordinary', siteImageKeyTag: undefined })
+  setSiteConnection(profile)
+  await renderModal()
+  const size = [...container.querySelectorAll('label')].find((label) => label.textContent?.startsWith('尺寸'))!.querySelector('button')!
+  await act(async () => size.click())
+  const button = (text: string) => [...container.querySelectorAll('button')].find((entry) => entry.textContent === text)!
+  await act(async () => button('按比例').click())
+  for (const label of ['1K', '2K', '4K', '自定义宽高']) expect(button(label).disabled).toBe(false)
+  await act(async () => button('2K').click())
+  await act(async () => button('确定').click())
+  expect(mocks.state.imageRegeneration).toMatchObject({ params: { size: '2048x2048', sitePixelSize: true } })
+  await selectOption('重生成配置', 'gallery:ordinary')
+  expect(button('生成新版本').disabled).toBe(true)
+  expect(container.textContent).toContain('当前路径不支持已选尺寸 2048x2048')
+  await act(async () => button('生成新版本').click())
+  expect(submitImageRegeneration).not.toHaveBeenCalled()
+  await selectOption('重生成配置', 'gallery:profile')
+  expect(button('生成新版本').disabled).toBe(false)
 })
 
 /** 展开真实公共 Select 并点击选项，验证组件到独立草稿的完整交互。 */

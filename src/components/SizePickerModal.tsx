@@ -56,7 +56,7 @@ function findPresetForSize(size: string) {
   return null
 }
 
-/** 按通道展示尺寸入口；比例模式准确保存目标比例并保留禁用像素入口，原生通道保留原有像素选择。 */
+/** 按生效的模型与分组展示尺寸，并说明比例通道或 CLI 设置限制像素选择的原因。 */
 export default function SizePickerModal({ currentSize, onSelect, onClose, allowAuto = true, codexCli = false, sizeMode = 'custom', grokModel = '', grokResolution = '1k', grokAspectRatio = '1:1', onGrokSelect, ratioOnly = false, imageAspectRatio }: Props) {
   const modalRef = useRef<HTMLDivElement>(null)
   usePreventBackgroundScroll(true, modalRef)
@@ -91,7 +91,9 @@ export default function SizePickerModal({ currentSize, onSelect, onClose, allowA
   const autoOnly = !compositionOnly && sizeMode === 'auto'
   const currentRatio = getRequestedImageAspectRatio({ size: currentSize, imageAspectRatio })
   const customSizeDisabled = isGrok || compositionOnly || fixedSizesOnly || autoOnly
-  const sizeDisabledReason = isGrok ? '当前 Grok 通道支持固定比例与 1K/2K 档位，不支持 4K、自定义像素和自定义比例' : compositionOnly ? '当前通道无法按指定像素输出，1K/2K/4K 和自定义宽高暂不可选；仅支持比例引导，像素由接口决定' : fixedSizesOnly ? '当前模型仅支持下方固定尺寸' : '当前模型尺寸能力尚未确认，使用接口自动尺寸'
+  const sizeDisabledReason = isGrok ? '当前 Grok 通道支持固定比例与 1K/2K 档位，不支持 4K、自定义像素和自定义比例'
+    : compositionOnly ? `${codexCli ? '已开启 Codex CLI 兼容模式' : '当前配置仅支持比例引导'}，无法按指定像素输出，像素由接口决定`
+    : fixedSizesOnly ? '当前模型仅支持下方固定尺寸' : '当前模型尺寸能力尚未确认，使用接口自动尺寸'
   const [fixedSize, setFixedSize] = useState(FIXED_IMAGE_SIZES.includes(currentSize) ? currentSize : 'auto')
   const currentParsedSize = parseSize(currentSize)
   const [mode, setMode] = useState<Mode>(() => {

@@ -6,6 +6,7 @@ import { DEFAULT_PARAMS, MAX_INPUT_IMAGES, type TaskRecord } from '../types'
 import { getActiveAgentRounds } from '../lib/agentConversationState'
 import { createDefaultOpenAIProfile, getActiveApiProfile, getAgentTextApiProfile, getAgentImageApiProfile, normalizeSettings, resolveApiProfileModel, splitModelList } from '../lib/apiProfiles'
 import { getImageParameterCapabilities, usesImageAspectRatio, supportsSitePixelSize } from '../lib/imageModels'
+import { isSiteOfficialImageProfile, usesCodexCli } from '../lib/siteProfiles'
 import { MAX_GROK_INPUT_IMAGES } from '../lib/grokImage'
 import { ensureImageCached, getCachedImage } from '../lib/imageCache'
 import { splitBatchPrompts } from '../lib/batchPrompts'
@@ -91,7 +92,7 @@ function AtImageOptionThumb({ option }: { option: AtImageOption }) {
   )
 }
 
-/** 管理输入、草稿及当前分组内的批量操作；参数沿用通道禁用态与提交校验。 */
+/** 管理输入、草稿及批量操作；画廊与 Agent 使用当前分组实际生效的图片参数。 */
 export default function InputBar() {
   const prompt = useStore((s) => s.prompt)
   const appMode = useStore((s) => s.appMode)
@@ -525,10 +526,14 @@ export default function InputBar() {
   const isFalProvider = activeProvider === 'fal'
   const isGrokProvider = activeProvider === 'grok'
   const imageCapabilities = getImageParameterCapabilities(activeProfile)
+  const codexCli = usesCodexCli(activeProfile)
   const inputImageLimit = isGrokProvider ? MAX_GROK_INPUT_IMAGES : MAX_INPUT_IMAGES
   const agentAutoImageCount = appMode === 'agent'
   const moderationDisabled = !imageCapabilities.moderation
-  const transparentOutputAvailable = appMode === 'gallery' && !isGrokProvider && (imageCapabilities.transparency || imageCapabilities.sizeMode !== 'auto' && activeProfile.transparentBackgroundMethod === 'local')
+  const localBackground = activeProfile.transparentBackgroundMethod === 'local'
+  const transparentOutputAvailable = appMode === 'gallery'
+    ? !isGrokProvider && (imageCapabilities.transparency || imageCapabilities.sizeMode !== 'auto' && localBackground)
+    : isSiteOfficialImageProfile(activeProfile) && imageCapabilities.transparency && !localBackground
   const showTransparentOutputControl = transparentOutputAvailable && (params.output_format === 'png' || params.output_format === 'webp')
   const transparentOutputEnabled = transparentOutputAvailable && showTransparentOutputControl && params.transparent_output
   const compressionDisabled = params.output_format === 'png' || !imageCapabilities.compression
@@ -536,7 +541,7 @@ export default function InputBar() {
   const isFalTextToImage = isFalProvider && inputImages.length === 0
   const nDraftValue = Number(nInput)
   const effectiveNValue = Number.isNaN(nDraftValue) ? params.n : nDraftValue
-  const streamConcurrentByN = (isGrokProvider || activeProfile.codexCli || activeProfile.provider === 'openai' && (IS_SITE_MODE || activeProfile.streamImages || activeProfile.apiMode === 'responses')) && !agentAutoImageCount && effectiveNValue > 1
+  const streamConcurrentByN = (isGrokProvider || codexCli || activeProfile.provider === 'openai' && (IS_SITE_MODE || activeProfile.streamImages || activeProfile.apiMode === 'responses')) && !agentAutoImageCount && effectiveNValue > 1
   const nLimitHintText = agentAutoImageCount
     ? 'Agent 模式下数量由模型根据提示词自动决定'
     : isFalProvider
@@ -549,7 +554,7 @@ export default function InputBar() {
     : ratioOnly ? requestedRatio === 'auto' ? '自动' : requestedRatio
     : isFalTextToImage && params.size === 'auto'
     ? DEFAULT_FAL_IMAGE_SIZE
-    : (activeProfile.codexCli ? normalizeCodexCliImageSize(params.size) : normalizeImageSize(params.size)) || DEFAULT_PARAMS.size
+    : (codexCli ? normalizeCodexCliImageSize(params.size) : normalizeImageSize(params.size)) || DEFAULT_PARAMS.size
 
   const qualityOptions = imageCapabilities.qualities.filter((quality) => !isFalProvider || quality !== 'auto').map((quality) => ({ label: quality, value: quality }))
   const atImageLimit = inputImages.length >= inputImageLimit
@@ -560,8 +565,8 @@ export default function InputBar() {
   }, [transparentOutputHint.hide])
   const compressionHint = useHintTooltip({ enabled: () => compressionDisabled })
   const moderationHint = useHintTooltip({ enabled: () => moderationDisabled })
-  const sizeHint = useHintTooltip({ enabled: () => isFalTextToImage || activeProfile.codexCli })
-  const qualityHint = useHintTooltip({ enabled: () => activeProfile.codexCli || isFalProvider })
+  const sizeHint = useHintTooltip({ enabled: () => isFalTextToImage || ratioOnly })
+  const qualityHint = useHintTooltip({ enabled: () => imageCapabilities.qualities.length === 1 || isFalProvider })
   const nLimitHint = useHintTooltip({ autoHideMs: 2000 })
   const streamConcurrentHint = useHintTooltip({ enabled: () => streamConcurrentByN })
   const maskTargetImage = maskDraft
@@ -1775,7 +1780,7 @@ export default function InputBar() {
           imageAspectRatio={params.imageAspectRatio}
           onClose={() => setShowSizePicker(false)}
           allowAuto={!isFalTextToImage}
-          codexCli={activeProfile.codexCli}
+          codexCli={codexCli}
           sizeMode={imageCapabilities.sizeMode}
           grokModel={activeProfile.model}
           grokResolution={params.resolution}

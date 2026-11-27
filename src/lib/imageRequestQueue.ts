@@ -1,4 +1,4 @@
-import { SiteUserConcurrencyError } from './siteUserConcurrency'
+import { SiteImageRateLimitError, SiteUserConcurrencyError } from './siteUserConcurrency'
 
 /** 仅归属已验证的同站用户和密钥共用 scope。read 查询用户上限与全账号活动请求快照。 */
 export interface ImageQueueQuota {
@@ -10,6 +10,8 @@ interface QueueOptions {
   lane?: 'openai' | 'grok'
   /** 本站 Agent 批量工具允许在用户槽明确拒收后退避重试。 */
   agentBatch?: boolean
+  /** 本站官方图片组在任何图片入口使用同账号额度，首次查询失败时共享两个槽。 */
+  officialImageGroup?: boolean
   accountQuota?: ImageQueueQuota
   /** 发送前先持久化该次尝试，失败或在写盘期间取消时不发送。 */
   beforeStart?: () => Promise<void>
@@ -42,8 +44,9 @@ interface QueueEntry {
 
 const waiting: QueueEntry[] = []
 const active = { openai: 0, grok: 0 }
-// 已核对的账号按 scope 合并；未识别的批次共享退避状态，与已验证账号的快照隔离。
-const accounts = new Map<string | undefined, BatchAccount>()
+// 已核实账号按 scope 合并；未识别的官方组与普通 Agent 批次各自共享回退容量。
+const unknownImageGroup = Symbol('unknown-image-group')
+const accounts = new Map<string | typeof unknownImageGroup | undefined, BatchAccount>()
 const IMAGE_REQUEST_CONCURRENCY = 10
 const RETRY_DELAYS = [2000, 4000]
 const QUOTA_POLL_MS = 5000
@@ -63,7 +66,7 @@ async function refreshAccountQuota(account: BatchAccount, quota: ImageQueueQuota
     account.capacity = account.maxConcurrency
     if (snapshot && Number.isSafeInteger(snapshot.maxConcurrency) && snapshot.maxConcurrency > 0) {
       account.maxConcurrency = Math.min(IMAGE_REQUEST_CONCURRENCY, snapshot.maxConcurrency)
-      // 本页已派发且仍在途的 Agent 图片可能已计入读数，本次能使用的槽位只扣除估算的外部占用。
+      // 本页已派发的图片可能已计入读数，只扣除估算的外部占用。
       const used = snapshot.currentConcurrency
       const external = used !== undefined && Number.isSafeInteger(used) ? Math.max(0, used - account.inFlight) : 0
       account.capacity = Math.max(0, Math.min(IMAGE_REQUEST_CONCURRENCY, snapshot.maxConcurrency - external))
@@ -78,7 +81,7 @@ async function refreshAccountQuota(account: BatchAccount, quota: ImageQueueQuota
   }
 }
 
-/** 按入队顺序分配页面和账号槽位；不同账号及普通画廊可以越过正在等待快照或退避的批次。 */
+/** 按序分配页面和账号槽位；不同账号独立等待快照或退避，空闲账号仅保留至限流结束。 */
 function drainImageQueue() {
   clearTimeout(wakeTimer)
   let nextWakeAt = Infinity
@@ -87,6 +90,10 @@ function drainImageQueue() {
   }
   for (const [scope, account] of accounts) {
     if (!account.active && !waiting.some((entry) => entry.account === account)) {
+      if (Date.now() < account.resumeAt) {
+        nextWakeAt = Math.min(nextWakeAt, account.resumeAt)
+        continue
+      }
       accounts.delete(scope)
       account.reading?.abort()
     }
@@ -126,22 +133,23 @@ function drainImageQueue() {
     entry.position = index + 1
     entry.options.onState?.('queued', entry.position)
   })
-  if (Number.isFinite(nextWakeAt)) wakeTimer = setTimeout(drainImageQueue, Math.max(0, nextWakeAt - Date.now()))
+  if (Number.isFinite(nextWakeAt)) wakeTimer = setTimeout(drainImageQueue, Math.min(2_147_483_647, Math.max(0, nextWakeAt - Date.now())))
 }
 
-/** 将单图请求排队。用户槽明确拒收时收紧该账号的并发额度，随后每成功执行一个窗口至多加一。 */
+/** 为单图分配页面与账号槽；临时限流暂停后续提交，仅 Agent 收到明确的转发前拒绝时重发。 */
 export function enqueueImageRequest<T>(worker: () => Promise<T>, options: QueueOptions & {
   /** 部分接口会用正常返回值承载单图错误，只有实际成功的结果允许调高窗口。 */
   isSuccessful?: (result: T) => boolean
 } = {}): Promise<T> {
   let account: BatchAccount | undefined
-  if (options.agentBatch) {
-    const scope = options.accountQuota?.scope
+  if (options.agentBatch || options.officialImageGroup) {
+    const scope = options.accountQuota?.scope ?? (options.officialImageGroup ? unknownImageGroup : undefined)
     account = accounts.get(scope)
     if (!account) {
+      const initialCapacity = options.officialImageGroup ? 2 : IMAGE_REQUEST_CONCURRENCY
       account = {
-        active: 0, inFlight: 0, maxConcurrency: IMAGE_REQUEST_CONCURRENCY,
-        capacity: IMAGE_REQUEST_CONCURRENCY, learnedLimit: IMAGE_REQUEST_CONCURRENCY,
+        active: 0, inFlight: 0, maxConcurrency: initialCapacity,
+        capacity: initialCapacity, learnedLimit: IMAGE_REQUEST_CONCURRENCY,
         successes: 0, refusalGeneration: 0, resumeAt: 0, refreshAt: 0,
       }
       accounts.set(scope, account)
@@ -185,6 +193,9 @@ export function enqueueImageRequest<T>(worker: () => Promise<T>, options: QueueO
           }
           resolve(result)
         } catch (error) {
+          if (sent && account && options.officialImageGroup && error instanceof SiteImageRateLimitError) {
+            account.resumeAt = Math.max(account.resumeAt, Date.now() + (error.retryAfterMs ?? RETRY_DELAYS[0]))
+          }
           if (sent && account && error instanceof SiteUserConcurrencyError && !options.signal?.aborted && !options.isCancelled?.()) {
             if (generation === account.refusalGeneration) {
               account.learnedLimit = Math.max(1, Math.floor(Math.min(account.learnedLimit, account.active) / 2))
@@ -192,7 +203,7 @@ export function enqueueImageRequest<T>(worker: () => Promise<T>, options: QueueO
               account.refusalGeneration++
             }
             const delay = Math.max(RETRY_DELAYS[retries] ?? 0, error.retryAfterMs ?? 0)
-            if (retries < RETRY_DELAYS.length && delay <= 60_000) {
+            if (options.agentBatch && retries < RETRY_DELAYS.length && delay <= 60_000) {
               retries++
               account.resumeAt = Math.max(account.resumeAt, Date.now() + delay)
               waiting.push(entry)

@@ -8,6 +8,7 @@ import { usePreventBackgroundScroll } from '../hooks/usePreventBackgroundScroll'
 import { useTooltip } from '../hooks/useTooltip'
 import { ensureImageCached, getCachedImage } from '../lib/imageCache'
 import { formatImageRatio } from '../lib/size'
+import { isSiteOfficialImageProfile } from '../lib/siteProfiles'
 import { ActualValueBadge, DetailParamValue, getTaskImageActualParams } from '../lib/paramDisplay'
 import { getBase64ImageFormat } from '../lib/imageApiShared'
 import ImageParameterNotice from './ImageParameterNotice'
@@ -17,13 +18,13 @@ import { dismissAllTooltips } from '../lib/tooltipDismiss'
 import { downloadImageEntriesAsZip, downloadImageIds, getDownloadErrorMessage, getImageZipEntries, withSaveLocation } from '../lib/downloadImages'
 import { isAgentTaskPromptPending } from '../lib/taskPromptDisplay'
 import { getImageComments, getTaskPromptText, replaceImageMentionsForApi } from '../lib/promptImageMentions'
-import { getApiProviderLabel } from '../lib/apiProfiles'
+import { getActiveApiProfile, getApiProviderLabel } from '../lib/apiProfiles'
 import { CloseIcon, CodeIcon, CopyIcon, DownloadIcon, EditIcon, LinkIcon, TrashIcon } from './icons'
 
 import ViewportTooltip from './ViewportTooltip'
 import { CommentBadge } from './CommentMarks'
 
-/** 展示任务和逐图实际参数，按原编号说明未发送、待确认或已完成的结果。 */
+/** 展示任务和逐图实际参数，按原编号说明请求结果，并按当前配置决定是否提示 CLI 兼容模式。 */
 export default function DetailModal() {
   const tasks = useStore((s) => s.tasks)
   const detailTaskId = useStore((s) => s.detailTaskId)
@@ -249,7 +250,7 @@ export default function DetailModal() {
   const promptSentToApi = replaceImageMentionsForApi(requestPrompt, task.inputImageIds.length).trim()
   const showRevisedPrompt = Boolean(currentRevisedPrompt && currentRevisedPrompt !== promptSentToApi)
   const codexCliPromptKey = getCodexCliPromptKey(settings)
-  const hasHandledPromptWarning = settings.codexCli || dismissedCodexCliPrompts.includes(codexCliPromptKey)
+  const hasHandledPromptWarning = settings.codexCli || isSiteOfficialImageProfile(getActiveApiProfile(settings)) || dismissedCodexCliPrompts.includes(codexCliPromptKey)
   const isGrok = task.apiProvider === 'grok'
   const taskProvider = task.apiProvider
   const isOpenAiTask = (taskProvider ?? 'openai') === 'openai'

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { enqueueImageRequest } from './imageRequestQueue'
-import { SiteUserConcurrencyError } from './siteUserConcurrency'
+import { SiteImageRateLimitError, SiteUserConcurrencyError } from './siteUserConcurrency'
 
 describe.each(['openai', 'grok'] as const)('%s 页面图片请求队列', (lane) => {
   it('跨任务共享十个槽位，第十一个等待，任一完成立即补位', async () => {
@@ -89,6 +89,40 @@ it('未知账号时 Agent 可以占用全部十槽，画廊仍与它共享页面
   }
   expect(started).toHaveBeenCalledTimes(12)
   expect(gallery).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])('图片组画廊、补图和 Agent 共用账号容量，额度可查=%s', async (known) => {
+  let finish!: () => void
+  const gate = new Promise<void>((resolve) => { finish = resolve })
+  const run = vi.fn(() => gate)
+  const quota = known ? { scope: 'official-a', read: async () => ({ maxConcurrency: 4, currentConcurrency: 1 }) } : undefined
+  const pending = Array.from({ length: 10 }, (_, index) => enqueueImageRequest(run, {
+    officialImageGroup: true, agentBatch: index % 2 === 1, accountQuota: quota,
+  }))
+  try {
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(known ? 3 : 2))
+  } finally {
+    finish()
+    await Promise.all(pending)
+  }
+})
+
+it('图片组收到临时限流后，在 Retry-After 到期前暂停新任务且不重新生成失败图片', async () => {
+  vi.useFakeTimers()
+  const options = { officialImageGroup: true }
+  const limited = vi.fn(async () => { throw new SiteImageRateLimitError('暂时限流', 4000) })
+  const next = vi.fn(async () => 'ok')
+  try {
+    await expect(enqueueImageRequest(limited, options)).rejects.toThrow('暂时限流')
+    const job = enqueueImageRequest(next, options)
+    await vi.advanceTimersByTimeAsync(3999)
+    expect(next).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await job).toBe('ok')
+    expect(limited).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('同一账号两批共享一个快照并扣除外部占用，归属未知与其他账号独立调度', async () => {

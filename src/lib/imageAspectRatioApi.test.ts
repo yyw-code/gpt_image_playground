@@ -10,7 +10,7 @@ import { PROMPT_REWRITE_GUARD_PREFIX } from './imageApiShared'
 const mocks = vi.hoisted(() => ({ siteMode: { IS_SITE_MODE: true } }))
 vi.mock('./siteMode', () => mocks.siteMode)
 
-const profile = createDefaultOpenAIProfile({ id: 'site', baseUrl: 'https://site.example/v1', apiKey: 'test-key', codexCli: false })
+const profile = createDefaultOpenAIProfile({ id: 'site', baseUrl: 'https://northbytehub.52ym.xyz/v1', apiKey: 'test-key', codexCli: false })
 const params: TaskParams = Object.freeze({ ...DEFAULT_PARAMS, size: '2016x864', quality: 'high', output_format: 'webp', output_compression: 80, n: 3 })
 const prompt = 'Draw a cat.'
 const composition = 'Composition: 21:9 aspect ratio, landscape canvas.'
@@ -25,10 +25,42 @@ describe('站点目标比例发送', () => {
     await callImageApi(opts)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ size, prompt, quality: 'auto' })
-    for (const patch of [{ inputImageDataUrls: [referenceImage] }, { galleryTextToImage: false }, { maskDataUrl: referenceImage }]) {
-      await expect(callImageApi({ ...opts, ...patch })).rejects.toThrow('不支持已选尺寸')
+  })
+
+  it.each([false, true])('已识别图片组的 2.6 多图请求在参考图=%s 时保留质量、透明、复杂度和尺寸', async (edit) => {
+    const fetchMock = mockImageResponse()
+    const selected = { ...profile, model: 'gpt-image-2.6-sunburst', codexCli: true, streamImages: false,
+      responseFormatB64Json: true, siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, profile.apiKey) }
+    const settings = normalizeSettings({ profiles: [selected], activeProfileId: selected.id })
+    await callImageApi({ settings, params: { ...params, n: 2, transparent_output: true, quality: 'max', complexity: 'medium' },
+      prompt, nativeTransparentBackground: true, inputImageDataUrls: edit ? [referenceImage] : [] })
+    const submits = fetchMock.mock.calls.filter(([url]) => String(url) === `${profile.baseUrl}/images/${edit ? 'edits' : 'generations'}`)
+    expect(submits).toHaveLength(2)
+    for (const [, init] of submits) {
+      const body = init?.body instanceof FormData ? Object.fromEntries(init.body.entries()) : JSON.parse(String(init?.body))
+      expect(body).toMatchObject({ model: selected.model, prompt, size: params.size, quality: 'max', complexity: 'medium',
+        background: 'transparent', output_format: 'webp', output_compression: edit ? '80' : 80 })
+      expect(body).not.toHaveProperty('response_format')
     }
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('图片组在画廊 Responses、Agent 原生及批量工具上发送 2.6 参数', async () => {
+    const fetchMock = mockImageResponse()
+    const selected = { ...profile, apiMode: 'responses' as const, model: 'gpt-6.1-sol', imageGenerationModel: 'gpt-image-2.6-sunburst',
+      codexCli: true, streamImages: false, siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, profile.apiKey) }
+    const settings = normalizeSettings({ profiles: [selected], activeProfileId: selected.id })
+    const requested: TaskParams = { ...params, n: 1, transparent_output: true, quality: 'max', complexity: 'low' }
+    await callImageApi({ settings, params: requested, prompt, inputImageDataUrls: [], nativeTransparentBackground: true })
+    await callAgentResponsesApi({ settings, profile: selected, params: requested, input: prompt })
+    await callBatchImageSingle({ profile: selected, params: requested, prompt, batchItemId: 'cover', referenceImageDataUrls: [referenceImage], allowPromptRewrite: true })
+    const submits = fetchMock.mock.calls.filter(([url]) => String(url) === `${profile.baseUrl}/responses`)
+    expect(submits).toHaveLength(3)
+    for (const [, init] of submits) {
+      const body = JSON.parse(String(init?.body))
+      expect(body.model).toBe(selected.model)
+      expect(body.tools[0]).toMatchObject({ type: 'image_generation', model: selected.imageGenerationModel, size: params.size,
+        quality: 'max', complexity: 'low', output_format: 'webp', output_compression: 80, background: 'transparent' })
+    }
   })
 
   it.each([false, true])('CLI=%s 时普通生成及参考图都发送明确的目标画布比例', async (codexCli) => {

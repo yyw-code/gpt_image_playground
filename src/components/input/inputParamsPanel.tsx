@@ -4,6 +4,7 @@ import type { ApiProfile, AppSettings, BatchProgress, BatchPromptMode, TaskParam
 import { DEFAULT_BATCH_PROMPT_CONCURRENCY, normalizeBatchPromptConcurrency } from '../../lib/batchPrompts'
 import { getImageOutputIssues, getImageParameterCapabilities, usesImageAspectRatio, getSitePixelSizeError } from '../../lib/imageModels'
 import { isTauri } from '../../lib/platform'
+import { isSiteOfficialImageProfile } from '../../lib/siteProfiles'
 import { IS_SITE_MODE } from '../../lib/siteMode'
 import { dismissAllTooltips } from '../../lib/tooltipDismiss'
 import Select from '../Select'
@@ -96,7 +97,7 @@ interface HintTooltipState {
   startTouch: () => void
 }
 
-/** 按当前通道逐项展示参数能力；保留禁用候选和旧值，只有用户操作才恢复可用默认值。 */
+/** 按密钥分组和模型逐项展示参数能力与队列说明；保留禁用候选和旧值，只有用户操作才恢复可用默认值。 */
 export default function InputParamsPanel({
   params,
   setParams,
@@ -207,6 +208,7 @@ export default function InputParamsPanel({
   onStopBatch: () => void
 }) {
   const isGrok = activeProfile.provider === 'grok'
+  const officialImageGroup = isSiteOfficialImageProfile(activeProfile)
   const capabilities = getImageParameterCapabilities(activeProfile)
   const outputIssues = capabilities.siteRestricted ? getImageOutputIssues(params, activeProfile) : {}
   const availableDefaults = { ...DEFAULT_PARAMS, quality: capabilities.qualities[0], output_format: capabilities.formats[0] ?? 'png', complexity: undefined }
@@ -221,6 +223,11 @@ export default function InputParamsPanel({
       : compressionDisabled ? null : `压缩 ${outputCompressionInput || '默认'}`,
     moderationDisabled ? null : `审核 ${params.moderation}`,
   ].filter(Boolean).join(' · ')
+  const officialQueueHint = '图片组按主站账号可用并发排队，同页最多 10 个在途请求。首次读不到账号额度时最多同时发送 2 个。'
+  const backgroundReason = params.output_format === 'jpeg' ? 'JPEG 不支持透明背景'
+    : agentAutoImageCount && activeProfile.transparentBackgroundMethod === 'local'
+    ? 'Agent 图片工具仅支持接口原生透明背景。'
+    : capabilities.outputReason
   const unavailableReason = '当前模型或通道不支持此参数，使用接口默认值'
   const visibleQualityOptions = (['auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const).map((value) => ({ label: qualityOptions.find((item) => item.value === value)?.label ?? value, value, disabled: !capabilities.qualities.includes(value) || isFalProvider && value === 'auto', disabledReason: capabilities.qualityReason }))
   const prefix = (text: string) => <span className="mr-1.5 text-gray-400 dark:text-gray-500">{text}</span>
@@ -346,12 +353,12 @@ export default function InputParamsPanel({
           className="bg-transparent text-xs focus:outline-none disabled:cursor-not-allowed [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
         />
         <ButtonTooltip visible={nLimitHint.visible} text={nLimitHintText} />
-        <ButtonTooltip visible={streamConcurrentByN && streamConcurrentHint.visible && !nLimitHint.visible} text={isGrok ? '目标张数拆为独立单图请求，同一页面最多同时发送 10 个 Grok 请求；后端繁忙时仍可能排队，保留部分成功，不自动补图' : IS_SITE_MODE && activeProfile.provider === 'openai' ? '同一页面最多同时发送 10 个 ChatGPT 图片请求；后端繁忙时仍可能排队，保留成功图片，失败后可手动补图' : '目标张数拆为独立单图请求；张数不是并发限制，实际成功张数以结果为准'} />
+        <ButtonTooltip visible={streamConcurrentByN && streamConcurrentHint.visible && !nLimitHint.visible} text={isGrok ? '目标张数拆为独立单图请求，同一页面最多同时发送 10 个 Grok 请求；后端繁忙时仍可能排队，保留部分成功，不自动补图' : officialImageGroup ? officialQueueHint : IS_SITE_MODE && activeProfile.provider === 'openai' ? '同一页面最多同时发送 10 个 ChatGPT 图片请求；后端繁忙时仍可能排队，保留成功图片，失败后可手动补图' : '目标张数拆为独立单图请求；张数不是并发限制，实际成功张数以结果为准'} />
       </label>
       <ParamPopoverChip label="更多" summary={moreSummary} className="sm:min-w-[5rem]">
         {pixelError && <p role="alert" className="text-xs text-amber-600">{pixelError}</p>}
         {ratioOnly && <p className="text-xs text-gray-500">目标比例用于引导构图，不保证精确比例或像素，实际分辨率由模型决定；1K/2K/4K 和自定义像素暂不可选。按原图核对比例，偏差超过 1% 时标黄提示。质量、格式是否执行以返回结果为准。</p>}
-        {!ratioOnly && activeProfile.provider === 'openai' && capabilities.nativeOutput && <p className="text-xs text-gray-500">原生模式通过接口参数发送尺寸，不自动向提示词追加比例。质量、格式是否执行以返回结果为准；优先使用 PNG，其他格式可能被上游替换。</p>}
+        {!ratioOnly && activeProfile.provider === 'openai' && capabilities.nativeOutput && <p className="text-xs text-gray-500">{officialImageGroup ? '原生模式通过接口参数发送尺寸、质量和格式，结果按原图核对。' : '原生模式通过接口参数发送尺寸，不自动向提示词追加比例。质量、格式是否执行以返回结果为准；优先使用 PNG，其他格式可能被上游替换。'}</p>}
         {!capabilities.nativeOutput && (
           <>
             <p className="text-gray-500">{isGrok
@@ -374,7 +381,7 @@ export default function InputParamsPanel({
               />
             </div>
           </div>
-          <p className="mt-1 text-xs text-gray-500">{capabilities.complexity ? '控制构图规划，与画质分开；接口默认 high，简单编辑可选择 low 以减少等待。' : capabilities.outputReason}</p>
+          <p className="mt-1 text-xs text-gray-500">{capabilities.complexity ? '控制构图规划，与画质分开；接口默认 high，简单编辑可选择 low 以减少等待。' : officialImageGroup ? '构图复杂度仅适用于支持此参数的 GPT Image 2.6 图片模型。' : capabilities.outputReason}</p>
           {outputIssues.complexity && <p className="text-xs text-amber-600 dark:text-amber-400">{outputIssues.complexity}</p>}
         </div>
         <div className={ROW_CLASS}>
@@ -430,10 +437,10 @@ export default function InputParamsPanel({
           </div>
             <ButtonTooltip
               visible={transparentOutputHint.visible}
-              text={showTransparentOutputControl ? '实现方式可在设置的 API 配置中选择' : params.output_format === 'jpeg' ? 'JPEG 不支持透明背景' : capabilities.outputReason}
+              text={showTransparentOutputControl ? '实现方式可在设置的 API 配置中选择' : backgroundReason}
             />
           </div>
-        {(outputIssues.transparent_output || !showTransparentOutputControl) && <p className={`text-xs ${outputIssues.transparent_output ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500'}`}>{outputIssues.transparent_output ?? (params.output_format === 'jpeg' ? 'JPEG 不支持透明背景' : capabilities.outputReason)}</p>}
+        {(outputIssues.transparent_output || !showTransparentOutputControl) && <p className={`text-xs ${outputIssues.transparent_output ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500'}`}>{outputIssues.transparent_output ?? backgroundReason}</p>}
         <label
           className={ROW_CLASS}
           onMouseEnter={compressionHint.show}
@@ -509,7 +516,7 @@ export default function InputParamsPanel({
               onToggle={() => onBatchChange({ batchPromptEnabled: !batchEnabled })}
             />
           </div>
-          {IS_SITE_MODE && activeProfile.provider === 'openai' && <p className="text-xs text-gray-500">本站 ChatGPT 图片请求在同一页面共享 10 个并发名额，批量并发设置不能突破此上限；后端繁忙时仍可能排队。</p>}
+          {IS_SITE_MODE && activeProfile.provider === 'openai' && <p className="text-xs text-gray-500">{officialImageGroup ? officialQueueHint : '本站 ChatGPT 图片请求在同一页面共享 10 个并发名额，批量并发设置不能突破此上限；后端繁忙时仍可能排队。'}</p>}
           {batchEnabled && (
             <>
               <div className={ROW_CLASS}>

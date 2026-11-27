@@ -73,7 +73,7 @@ export interface CustomProviderDefinition {
 }
 
 export interface ApiProfile {
-  /** 本站已验收图片组的密钥指纹，仅用于识别参数能力。 */
+  /** 本人密钥列表中已识别的本站图片组指纹，供前端选择参数与队列使用。 */
   siteImageKeyTag?: string
   id: string
   /** 当前部署指定的默认预置配置。 */

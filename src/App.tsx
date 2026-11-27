@@ -8,6 +8,7 @@ import { getDefaultPresetProfileId, getPresetProfileIds, isPresetConfigOnlyEnabl
 import { useDockerApiUrlMigrationNotice } from './hooks/useDockerApiUrlMigrationNotice'
 import { useAppFonts } from './hooks/useAppFonts'
 import { useCloseConfirm } from './hooks/useCloseConfirm'
+import { useSiteImageKeyLookup } from './hooks/useSiteImageKeyLookup'
 import { promptImportLink, useImportLinks } from './hooks/useImportLinks'
 import { useAutoUpdateCheck } from './hooks/useReleaseUpdates'
 import { useSaveLocationPrompt } from './hooks/useSaveLocationPrompt'
@@ -44,6 +45,26 @@ import { getTauriStorageLoadError } from './lib/tauriStorage'
 let defaultConfigImportStarted = false
 // 预留桌面原有的单行参数栏和操作按钮所需宽度。
 const DESKTOP_HISTORY_QUERY = '(min-width: 1280px)'
+
+/** 在工作台按当前画廊或 Agent 配置识别已保存的 Key，兼容手动粘贴后立即关窗及旧数据。 */
+function ActiveImageKeyLookup() {
+  const scope = useStore((s) => s.appMode === 'agent' ? 'agentProfiles' : 'profiles')
+  const profile = useStore((s) => {
+    if (s.showSettings) return null
+    const id = s.appMode === 'gallery' ? s.settings.activeProfileId : s.settings.agentApiConfigMode === 'hybrid'
+      ? s.settings.agentImageProfileId : s.settings.agentTextProfileId
+    return s.settings[scope].find((item) => item.id === id) ?? null
+  })
+  useSiteImageKeyLookup(profile, (apiKey, siteImageKeyTag) => {
+    const state = useStore.getState()
+    const profiles = state.settings[scope]
+    const current = profiles.find((item) => item.id === profile?.id)
+    if (state.showSettings || !current || current.apiKey.trim() !== apiKey || current.baseUrl !== profile?.baseUrl ||
+      current.apiProxy !== profile.apiProxy || current.provider !== 'openai' || current.siteImageKeyTag === siteImageKeyTag) return
+    state.setSettings({ [scope]: profiles.map((item) => item === current ? { ...item, siteImageKeyTag } : item) })
+  })
+  return null
+}
 
 /** 初始化工作台与历史布局，保留输入上下文，并在观察其他页面的生成任务时更新进度。 */
 export default function App() {
@@ -239,6 +260,7 @@ export default function App() {
 
   return (
     <>
+      {IS_SITE_MODE && startupImportDone && <ActiveImageKeyLookup />}
       <div hidden={showSettings} inert={showSettings} data-agent-history-open={(desktopHistory && historyOpen) || undefined}>
         <Header desktopHistory={desktopHistory ? { open: historyOpen, setOpen: setHistoryOpen } : undefined} />
         {appMode === 'agent' ? (

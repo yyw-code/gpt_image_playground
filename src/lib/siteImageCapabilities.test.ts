@@ -2,21 +2,30 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS } from '../types'
 import { createDefaultOpenAIProfile, normalizeSettings } from './apiProfiles'
 import { getImageParameterCapabilities, getImageRequestParameters, usesImageAspectRatio } from './imageModels'
-import { getImageSubmissionError, normalizeParamsForSettings } from './paramCompatibility'
+import { getAgentImageParams, getImageSubmissionError, normalizeParamsForSettings } from './paramCompatibility'
 import { getSiteImageKeyTag, setSiteConnection } from './siteProfiles'
 
 const mode = vi.hoisted(() => ({ IS_SITE_MODE: true }))
 vi.mock('./siteMode', () => mode)
 
-const profile = createDefaultOpenAIProfile({ baseUrl: 'https://site.example/v1', codexCli: false })
+const profile = createDefaultOpenAIProfile({ baseUrl: 'https://northbytehub.52ym.xyz/v1', codexCli: false })
 afterEach(() => { setSiteConnection(); mode.IS_SITE_MODE = true })
 
 describe('本站参数按实际通道限制', () => {
-  it('切换配置、模型、流式或 CLI 后保留已选像素并阻止提交，切回后恢复', () => {
+  it('Agent 提交保留图片组选择的 API 原生透明，其他分组和本地去背景独立处理', () => {
+    setSiteConnection(profile)
+    const selected = { ...profile, apiKey: 'fixture-agent', siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, 'fixture-agent'), transparentBackgroundMethod: 'api' as const }
+    const params = { ...DEFAULT_PARAMS, n: 5, transparent_output: true }
+    expect(getAgentImageParams(params, selected)).toMatchObject({ n: DEFAULT_PARAMS.n, transparent_output: true })
+    expect(getAgentImageParams(params, { ...selected, siteImageKeyTag: undefined }).transparent_output).toBe(false)
+    expect(getAgentImageParams(params, { ...selected, transparentBackgroundMethod: 'local' }).transparent_output).toBe(false)
+  })
+
+  it('更换为未识别密钥后保留已选像素并阻止提交，切回后恢复', () => {
     setSiteConnection(profile)
     const selected = { ...profile, model: 'gpt-image-2', streamImages: false, apiKey: 'fixture', siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, 'fixture') }
     const params = { ...DEFAULT_PARAMS, size: '2800x2000', sitePixelSize: true as const }
-    for (const patch of [{ apiKey: 'other' }, { siteImageKeyTag: undefined }, { model: 'gpt-image-2.5-flare' }, { apiMode: 'responses' as const }, { streamImages: true }, { codexCli: true }]) {
+    for (const patch of [{ apiKey: 'other' }, { siteImageKeyTag: undefined }]) {
       const changed = { ...selected, ...patch }
       const settings = normalizeSettings({ profiles: [changed] })
       expect(usesImageAspectRatio(changed, true)).toBe(true)
@@ -25,6 +34,22 @@ describe('本站参数按实际通道限制', () => {
     }
     expect(usesImageAspectRatio(selected, true)).toBe(false)
     expect(getImageSubmissionError(params, normalizeSettings({ profiles: [selected] }), 1, true)).toBeNull()
+  })
+
+  it.each(['gpt-image-2', 'gpt-image-2.5-flare', 'gpt-image-2.6-sunburst'])('图片组 %s 在生成、编辑和 Responses 工具上使用原生像素、格式与对应模型的质量', (model) => {
+    setSiteConnection(profile)
+    for (const apiMode of ['images', 'responses'] as const) {
+      const selected = { ...profile, apiKey: 'fixture', siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, 'fixture'), apiMode,
+        model: apiMode === 'images' ? model : 'gpt-6.1-sol', imageGenerationModel: model, codexCli: true, streamImages: true }
+      const settings = normalizeSettings({ profiles: [selected] })
+      const params = { ...DEFAULT_PARAMS, size: '3840x2160', quality: 'high' as const, output_format: 'webp' as const, output_compression: 70 }
+      expect(usesImageAspectRatio(selected)).toBe(false)
+      expect(getImageSubmissionError(params, settings)).toBeNull()
+      expect(getImageRequestParameters(params, selected)).toMatchObject({ size: params.size, quality: 'high', output_format: 'webp', output_compression: 70 })
+      expect(getImageParameterCapabilities(selected).qualities.includes('max')).toBe(model !== 'gpt-image-2')
+      expect(getImageSubmissionError({ ...params, complexity: 'low' }, settings) === null).toBe(model === 'gpt-image-2.6-sunburst')
+      expect(getImageSubmissionError({ ...params, size: '1537x864' }, settings)).toContain('尺寸')
+    }
   })
 
   it.each(['gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2.6-sunburst', 'gpt-image-2.6-flare'])('%s 的画廊及 Agent 使用比例引导，不开放精确像素及未经验证的质量', (model) => {

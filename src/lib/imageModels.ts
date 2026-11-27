@@ -1,7 +1,7 @@
 import type { ApiProfile, TaskParams, TaskRecord } from '../types'
 import { getImageRatioSize, normalizeModelImageSize, type ImageSizeMode } from './size'
 import { IS_SITE_MODE } from './siteMode'
-import { getSiteImageKeyTag, isSiteApiProfile } from './siteProfiles'
+import { isSiteApiProfile, isSiteOfficialImageProfile, usesCodexCli } from './siteProfiles'
 
 export const DEFAULT_IMAGES_MODEL = 'gpt-image-2.5-sunburst'
 
@@ -22,18 +22,18 @@ interface ModelImageCapabilities {
   qualities: TaskParams['quality'][]
   /** 是否具备原生参数协议；具体输出字段须分别检查能力。 */
   nativeOutput: boolean
-  /** 仅已确认支持的原生 Images 通道开放构图复杂度。 */
+  /** 原生 Images 或已识别的官方图片组工具支持模型专属复杂度。 */
   complexity?: boolean
 }
 
-/** 按供应商、已知通道和图片模型提供统一能力；不根据密钥或域名猜测上游身份。 */
+/** 按供应商、实际 CLI 模式和图片模型返回原生接口的参数契约。 */
 function getModelImageCapabilities(profile: ApiProfile): ModelImageCapabilities {
   if (profile.provider === 'grok') return {
     sizeMode: 'grok',
     qualities: profile.model === 'grok-imagine-image-2.0' ? ['auto', 'low', 'medium'] : ['auto'],
     nativeOutput: false,
   }
-  if (profile.codexCli && profile.provider !== 'fal') return { sizeMode: 'composition', qualities: ['auto'], nativeOutput: false }
+  if (usesCodexCli(profile) && profile.provider !== 'fal') return { sizeMode: 'composition', qualities: ['auto'], nativeOutput: false }
   const model = getImageGenerationModel(profile).trim().toLowerCase()
   const standardQuality: TaskParams['quality'][] = ['auto', 'low', 'medium', 'high']
   if (profile.provider === 'openai') {
@@ -42,7 +42,7 @@ function getModelImageCapabilities(profile: ApiProfile): ModelImageCapabilities 
     if (/^gpt-image-2\.5-(sunburst|flare)(-2026-09-08)?$/.test(model)) return { sizeMode: 'custom', qualities: [...standardQuality, 'xhigh', 'max'], nativeOutput: true }
     if (/^gpt-image-2\.6-(sunburst|flare)$/.test(model)) return {
       sizeMode: 'custom', qualities: [...standardQuality, 'xhigh', 'max'], nativeOutput: true,
-      complexity: profile.apiMode === 'images',
+      complexity: profile.apiMode === 'images' || isSiteOfficialImageProfile(profile),
     }
     return { sizeMode: 'auto', qualities: ['auto'], nativeOutput: false }
   }
@@ -54,38 +54,40 @@ interface ImageParameterCapabilities extends ModelImageCapabilities {
   compression: boolean
   transparency: boolean
   moderation: boolean
-  /** 本站验证策略不外溢到外站或自定义供应商。 */
+  /** 本站保留不可用草稿并严格校验请求，两类分组分别按各自能力判断。 */
   siteRestricted: boolean
   formatReasons: Partial<Record<TaskParams['output_format'], string>>
   qualityReason: string
   outputReason: string
 }
 
-/** 本站六组合实测通过的非流式模型组合；其他模型、CLI 或流式不能借用此验证结果。 */
+/** 识别受限转发分组已验证的 Responses 组合；官方组按自己的接口契约发送。 */
 export function supportsSiteResponsesFormats(profile: ApiProfile): boolean {
   return IS_SITE_MODE && isSiteApiProfile(profile) && profile.provider === 'openai'
+    && !isSiteOfficialImageProfile(profile)
     && profile.apiMode === 'responses' && !profile.codexCli && !profile.streamImages
     && profile.model.trim() === 'gpt-6.1-sol' && getImageGenerationModel(profile) === 'gpt-image-2.5-sunburst'
 }
 
-/** 合并模型协议与本站实测边界；已验证的 Responses 组合开放三格式，不改变 Images 的限制。 */
+/** 官方图片组使用原生契约；其他本站密钥使用已验证的转发能力。 */
 export function getImageParameterCapabilities(profile: ApiProfile): ImageParameterCapabilities {
   const model = getModelImageCapabilities(profile)
   const siteRestricted = IS_SITE_MODE && profile.provider === 'openai' && isSiteApiProfile(profile)
-  const outputReason = siteRestricted
+  const limitedSiteGroup = siteRestricted && !isSiteOfficialImageProfile(profile)
+  const outputReason = limitedSiteGroup
     ? '当前本站通道尚未验证此参数，暂不可用'
     : '当前模型或通道不支持此参数，使用接口默认值'
-  const formats: TaskParams['output_format'][] = !model.nativeOutput ? [] : siteRestricted && !supportsSiteResponsesFormats(profile) ? ['png'] : ['png', 'jpeg', 'webp']
+  const formats: TaskParams['output_format'][] = !model.nativeOutput ? [] : limitedSiteGroup && !supportsSiteResponsesFormats(profile) ? ['png'] : ['png', 'jpeg', 'webp']
   return {
     ...model,
-    ...(siteRestricted ? { qualities: ['auto'] as TaskParams['quality'][], complexity: false } : {}),
+    ...(limitedSiteGroup ? { qualities: ['auto'] as TaskParams['quality'][], complexity: false } : {}),
     formats,
-    compression: model.nativeOutput && !siteRestricted && profile.provider !== 'fal',
-    transparency: model.nativeOutput && !siteRestricted,
-    moderation: model.nativeOutput && !siteRestricted && profile.provider !== 'fal',
+    compression: model.nativeOutput && !limitedSiteGroup && profile.provider !== 'fal',
+    transparency: model.nativeOutput && !limitedSiteGroup,
+    moderation: model.nativeOutput && !limitedSiteGroup && profile.provider !== 'fal',
     siteRestricted,
     formatReasons: Object.fromEntries((['png', 'jpeg', 'webp'] as const).filter((format) => !formats.includes(format)).map((format) => [format,
-      siteRestricted && format !== 'png'
+      limitedSiteGroup && format !== 'png'
         ? profile.apiMode === 'images' && format === 'webp'
           ? '当前本站 Images 通道请求 WebP 实际返回 PNG，暂不可用'
           : profile.apiMode === 'responses'
@@ -93,7 +95,8 @@ export function getImageParameterCapabilities(profile: ApiProfile): ImageParamet
             : `当前本站 Images 通道的 ${format.toUpperCase()} 与比例组合尚未验证，暂不可用`
         : outputReason,
     ])),
-    qualityReason: siteRestricted ? '当前本站通道未确认可控制质量，仅开放接口自动' : outputReason,
+    qualityReason: limitedSiteGroup ? '当前本站通道未确认可控制质量，仅开放接口自动'
+      : siteRestricted ? `当前图片模型可选质量为 ${model.qualities.join('、')}` : outputReason,
     outputReason,
   }
 }
@@ -119,26 +122,27 @@ export function getImageParameterMode(profile: ApiProfile): NonNullable<TaskReco
   return capabilities.nativeOutput || profile.provider === 'grok' ? 'native' : 'default'
 }
 
-/** 只有已识别密钥的本站画廊纯文生图可以使用验收通过的原生像素。 */
-export function supportsSitePixelSize(profile: ApiProfile, galleryTextToImage = false): boolean {
-  return galleryTextToImage && IS_SITE_MODE && isSiteApiProfile(profile) && profile.provider === 'openai'
-    && profile.model.trim() === 'gpt-image-2' && profile.apiMode === 'images' && !profile.codexCli && !profile.streamImages
-    && Boolean(profile.apiKey.trim() && profile.siteImageKeyTag)
-    && profile.siteImageKeyTag === getSiteImageKeyTag(profile.baseUrl, profile.apiKey)
+/** 图片组按实际图片模型开放原生像素；保留旧调用签名，编辑和工具也支持原生尺寸。 */
+export function supportsSitePixelSize(profile: ApiProfile, _galleryTextToImage = false): boolean {
+  return isSiteOfficialImageProfile(profile) && getModelImageCapabilities(profile).nativeOutput
 }
 
 /** 当前路径不能执行草稿保存的精确像素时保留旧值，并给出可操作的原因。 */
 export function getSitePixelSizeError(params: TaskParams, profile: ApiProfile, galleryTextToImage = false) {
+  if (isSiteOfficialImageProfile(profile) && params.size !== 'auto') {
+    const mode = getModelImageCapabilities(profile).sizeMode
+    if (normalizeModelImageSize(params.size, mode) !== params.size) return `当前模型不支持已选尺寸 ${params.size}，请重新选择尺寸。`
+  }
   if (!params.sitePixelSize || supportsSitePixelSize(profile, galleryTextToImage)) return null
   const capabilities = getImageParameterCapabilities(profile)
   if (!capabilities.siteRestricted && capabilities.nativeOutput && normalizeModelImageSize(params.size, capabilities.sizeMode) === params.size) return null
-  return `当前路径不支持已选尺寸 ${params.size}，请重新选择尺寸或切回图片分组的画廊文生图。`
+  return `当前路径不支持已选尺寸 ${params.size}，请重新选择尺寸或切回支持原生像素的图片分组配置。`
 }
 
-/** 本站已识别模型默认使用比例；已验收的画廊文生图路径开放原生像素。 */
-export function usesImageAspectRatio(profile: ApiProfile, galleryTextToImage = false): boolean {
+/** 非图片组的本站已知模型及兼容模式使用比例提示；官方组直接传入原生尺寸。 */
+export function usesImageAspectRatio(profile: ApiProfile, _galleryTextToImage = false): boolean {
   if (profile.provider === 'grok' || profile.provider === 'fal') return false
-  return profile.codexCli || IS_SITE_MODE && profile.provider === 'openai' && isSiteApiProfile(profile) && getImageParameterCapabilities(profile).sizeMode !== 'auto' && !supportsSitePixelSize(profile, galleryTextToImage)
+  return usesCodexCli(profile) || IS_SITE_MODE && profile.provider === 'openai' && isSiteApiProfile(profile) && !isSiteOfficialImageProfile(profile) && getImageParameterCapabilities(profile).sizeMode !== 'auto'
 }
 
 /** 只组装当前通道支持的字段；本站无效参数抛错，画廊和 Agent 均不得静默降级或绕过限制。 */

@@ -29,7 +29,12 @@ export function setSiteConnection(profile?: ApiProfile) {
     : { ...defaultConnection, baseUrl: connectionUrl(defaultConnection.baseUrl) }
 }
 
-/** 生成本地匹配标记，将验收记录绑定到连接和当前 Key，无需再保存一份明文。 */
+/** 判断部署是否为维护官方图片组 ID 19 的主站，避免跨站复用分组编号。 */
+export function hasOfficialImageGroup(): boolean {
+  return IS_SITE_MODE && getSiteConnection().baseUrl.replace(/\/$/, '') === 'https://northbytehub.52ym.xyz/v1'
+}
+
+/** 生成本地匹配标记，将已识别的图片组绑定到当前连接和 Key。 */
 export function getSiteImageKeyTag(baseUrl: string, apiKey: string): string {
   // FNV-1a 只用于区分本地配置，服务端独立验证密钥权限。
   let hash = 0xcbf29ce484222325n
@@ -50,6 +55,18 @@ export function isSiteApiProfile(profile: ApiProfile): boolean {
   return (profile.provider === 'openai' || profile.provider === 'grok') &&
     (profile.baseUrl === '' ? site.baseUrl === '' : Boolean(site.baseUrl) && connectionUrl(profile.baseUrl) === site.baseUrl) &&
     profile.apiProxy === site.apiProxy
+}
+
+/** 已核对分组的本站 OpenAI 密钥按官方模型和接口选择参数；换密钥或连接即失效。 */
+export function isSiteOfficialImageProfile(profile: ApiProfile): boolean {
+  return profile.provider === 'openai' && Boolean(profile.siteImageKeyTag && profile.apiKey.trim()) &&
+    hasOfficialImageGroup() && isSiteApiProfile(profile) &&
+    profile.siteImageKeyTag === getSiteImageKeyTag(profile.baseUrl, profile.apiKey)
+}
+
+/** 返回请求实际使用的 CLI 模式；识别图片组时保留原配置偏好供切换密钥后恢复。 */
+export function usesCodexCli(profile: ApiProfile): boolean {
+  return profile.codexCli && !isSiteOfficialImageProfile(profile)
 }
 
 /** 在请求前校验站点策略；缺少部署配置时明确失败，不回退官方接口或外站。 */
