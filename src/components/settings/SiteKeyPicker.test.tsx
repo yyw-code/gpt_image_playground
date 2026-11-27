@@ -40,8 +40,8 @@ function renderPicker(provider: ApiProfile['provider'] = 'openai', requireImageG
   const select = vi.fn()
   /** 模拟画廊或 Agent 编辑入口保存用户明确选择的 Key。 */
   function Harness({ id, provider }: { id: string; provider: ApiProfile['provider'] }) {
-    const [apiKey, setApiKey] = useState('')
-    return <SiteKeyPicker profile={{ ...profile, id, provider, apiKey }} requireImageGeneration={requireImageGeneration} onSelect={(value) => { select(value); setApiKey(value) }} />
+    const [selection, setSelection] = useState<Pick<ApiProfile, 'apiKey' | 'siteImageKeyTag'>>({ apiKey: '' })
+    return <SiteKeyPicker profile={{ ...profile, id, provider, ...selection }} requireImageGeneration={requireImageGeneration} onSelect={(apiKey, siteImageKeyTag) => { select(apiKey); setSelection({ apiKey, siteImageKeyTag }) }} />
   }
   /** 在同一实例中切换配置或生图类型，验证请求取消及候选隔离。 */
   const render = (id = profile.id, nextProvider = provider) => act(() => root!.render(<Harness id={id} provider={nextProvider} />))
@@ -64,6 +64,16 @@ describe('按名称选择主站个人密钥', () => {
     expect(p.container.textContent).toContain('已选择：我的生图密钥')
     expect(p.container.querySelector('ul')).toBeNull()
     expect(window.localStorage.length).toBe(1)
+  })
+
+  it('重新获取当前密钥时更新归属，同一把 Key 换组后取消原能力', async () => {
+    fetchMock.mockResolvedValueOnce({ ...page, items: [{ ...key, siteImageKeyTag: 'fixture-tag' }] }).mockResolvedValueOnce(page)
+    const p = renderPicker()
+    await act(async () => p.container.querySelector('button')!.click())
+    act(() => p.container.querySelector<HTMLButtonElement>('li button')!.click())
+    await act(async () => p.container.querySelector('button')!.click())
+    expect(p.select).toHaveBeenCalledTimes(2)
+    expect(p.select).toHaveBeenLastCalledWith(key.key)
   })
 
   it.each([

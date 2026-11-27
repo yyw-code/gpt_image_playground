@@ -73,6 +73,8 @@ export interface CustomProviderDefinition {
 }
 
 export interface ApiProfile {
+  /** 本站已验收图片组的密钥指纹，仅用于识别参数能力。 */
+  siteImageKeyTag?: string
   id: string
   /** 当前部署指定的默认预置配置。 */
   isDefault?: boolean
@@ -202,6 +204,8 @@ export interface AppSettings {
 // ===== 任务参数 =====
 
 export interface TaskParams {
+  /** 本站画廊明确指定的原生像素，切换到比例路径时保留以供修正。 */
+  sitePixelSize?: true
   /** Grok 原生分辨率；旧记录缺省时由请求配置补默认值。 */
   resolution?: '1k' | '2k'
   /** Grok 原生宽高比，与 GPT 的像素尺寸分别保存。 */

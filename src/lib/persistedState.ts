@@ -88,6 +88,7 @@ function normalizeStringArray(value: unknown, fallback: string[]) {
 function normalizeParams(value: unknown, fallback: TaskParams): TaskParams {
   if (!isRecord(value)) return fallback
   return {
+    ...(value.sitePixelSize === true ? { sitePixelSize: true } : {}),
     ...(normalizeImageAspectRatio(value.imageAspectRatio) ? { imageAspectRatio: normalizeImageAspectRatio(value.imageAspectRatio) } : {}),
     ...(normalizeGrokResolution(value.resolution) ? { resolution: normalizeGrokResolution(value.resolution) } : {}),
     ...(normalizeGrokAspectRatio(value.aspect_ratio) ? { aspect_ratio: normalizeGrokAspectRatio(value.aspect_ratio) } : {}),

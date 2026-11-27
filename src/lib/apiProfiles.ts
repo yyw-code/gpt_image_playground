@@ -30,7 +30,7 @@ import { DEFAULT_BATCH_PROMPT_CONCURRENCY, normalizeBatchPromptConcurrency } fro
 import { normalizeFontMode } from './fonts'
 import { GROK_IMAGE_MODELS, GROK_IMAGE_PROVIDER } from './grokImage'
 import { IS_SITE_MODE } from './siteMode'
-import { getSiteProfileError, isSiteApiProfile } from './siteProfiles'
+import { getSiteImageKeyTag, getSiteProfileError, isSiteApiProfile } from './siteProfiles'
 
 const OPENAI_DEFAULT_BASE_URL = 'https://api.openai.com/v1'
 const RAW_DEFAULT_API_URL = readRuntimeEnv(import.meta.env.VITE_DEFAULT_API_URL, 'VITE_DEFAULT_API_URL')
@@ -613,6 +613,8 @@ export function normalizeApiProfile(
     provider,
     baseUrl: provider === 'fal' ? rawBaseUrl.trim().replace(/\/+$/, '') : rawBaseUrl,
     apiKey: typeof record.apiKey === 'string' ? record.apiKey : defaults.apiKey,
+    siteImageKeyTag: typeof record.siteImageKeyTag === 'string' && typeof record.apiKey === 'string' && record.apiKey.trim()
+      && record.siteImageKeyTag === getSiteImageKeyTag(rawBaseUrl, record.apiKey) ? record.siteImageKeyTag : undefined,
     // 显式空模型表示等待用户选择，Responses 也不能在保存时偷偷填入默认文本模型。
     model: provider === 'openai' && typeof record.model === 'string'
       ? normalizeModelList(record.model)
@@ -1404,7 +1406,7 @@ function mergePresetImageSettings(
     if (!matched) return IS_SITE_MODE ? { ...importedProfile, apiKey: '' } : importedProfile
     // 同 ID 的旧地址、旧供应商或代理设置不再属于本次部署，不迁移其密钥。
     if (IS_SITE_MODE && (!isSiteApiProfile(matched) || matched.provider !== importedProfile.provider)) return matched
-    if (options.lockPresetParams) return { ...importedProfile, apiKey: matched.apiKey }
+    if (options.lockPresetParams) return { ...importedProfile, apiKey: matched.apiKey, siteImageKeyTag: matched.siteImageKeyTag }
     if (!previous) return { ...matched, baseUrl: importedProfile.baseUrl, isDefault: importedProfile.isDefault }
 
     const changed: Partial<ApiProfile> = {}

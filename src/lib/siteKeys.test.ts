@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://northbytehub.52ym.xyz/"}
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createDefaultOpenAIProfile } from './apiProfiles'
@@ -42,6 +43,20 @@ describe('主站本人密钥查询', () => {
     }))
     expect(JSON.stringify(fetchMock.mock.calls)).not.toContain('fixture-generation-key')
     expect(fetchMock.mock.calls[0][1]?.body).toBeUndefined()
+  })
+
+  it('按部署、分组 ID、平台和生图许可识别密钥，允许分组更名', async () => {
+    const group = { id: 19, name: '改名后的分组', platform: 'openai', allow_image_generation: true }
+    const item = { ...rawKey, group_id: 19, group }
+    fetchMock.mockResolvedValue(response([
+      item, { ...item, group: { ...group, name: '再改名' } },
+      { ...item, group_id: 20, group: { ...group, id: 20 } }, { ...item, group_id: 20 },
+      { ...item, group: { ...group, allow_image_generation: false } }, { ...item, group: { ...group, platform: 'grok' } }, rawKey,
+    ]))
+    const tags = (await fetchSiteKeys(profile)).items.map((key) => key.siteImageKeyTag)
+    expect(tags[0]).toBeTruthy()
+    expect(tags[1]).toBe(tags[0])
+    expect(tags.slice(2)).toEqual(Array(5).fill(undefined))
   })
 
   it('支持分页、空列表和空名称回退', async () => {

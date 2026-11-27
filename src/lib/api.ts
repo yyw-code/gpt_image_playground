@@ -5,7 +5,7 @@ import type { CallApiOptions, CallApiResult } from './imageApiShared'
 import { getGrokImageInputError } from './grokImage'
 import { normalizeParamsForSettings } from './paramCompatibility'
 import { getSiteProfileError } from './siteProfiles'
-import { getImageParameterCapabilities } from './imageModels'
+import { getImageParameterCapabilities, getSitePixelSizeError } from './imageModels'
 import { getBase64ImageFormat, normalizeBase64Image } from './imageApiShared'
 
 export type { CallApiOptions, CallApiResult } from './imageApiShared'
@@ -16,17 +16,21 @@ export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult>
   const profile = getActiveApiProfile(opts.settings)
   const siteError = getSiteProfileError(profile)
   if (siteError) throw new Error(siteError)
+  const galleryTextToImage = Boolean(opts.galleryTextToImage && !opts.inputImageDataUrls.length && !opts.maskDataUrl)
+  const sizeError = getSitePixelSizeError(opts.params, profile, galleryTextToImage)
+  if (sizeError) throw new Error(sizeError)
   if (profile.provider === 'fal') return callFalAiImageApi(opts, profile)
   if (profile.provider === 'grok') {
     const error = getGrokImageInputError(profile, opts.inputImageDataUrls.length, Boolean(opts.maskDataUrl))
     if (error) throw new Error(error)
     if (!opts.prompt.trim()) throw new Error('请输入提示词')
   }
-  const params = normalizeParamsForSettings(opts.params, opts.settings, { hasInputImages: opts.inputImageDataUrls.length > 0 })
+  const params = normalizeParamsForSettings(opts.params, opts.settings, { hasInputImages: opts.inputImageDataUrls.length > 0, galleryTextToImage })
   let delivered = false
   const commitBatchResult = opts.commitBatchResult
   const result = await callOpenAICompatibleImageApi({
     ...opts,
+    galleryTextToImage,
     params,
     commitBatchResult: opts.agentBatch && params.n === 1 && profile.provider === 'openai' && commitBatchResult
       ? (result) => commitBatchResult(normalizeFinalImageResult(result))

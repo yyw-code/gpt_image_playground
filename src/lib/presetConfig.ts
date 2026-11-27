@@ -123,7 +123,7 @@ function enforceSiteConfigPolicy(settings: AppSettings, options: { restoreSitePr
     const existingIdx = profiles.findIndex((profile) => profile.id === id && isSiteApiProfile(profile) && profile.provider === preset.provider)
     if (existingIdx >= 0) {
       if (isPresetConfigParamsLocked()) {
-        profiles[existingIdx] = { ...preset, id, apiKey: profiles[existingIdx].apiKey, selectedModel: profiles[existingIdx].selectedModel }
+        profiles[existingIdx] = { ...preset, id, apiKey: profiles[existingIdx].apiKey, siteImageKeyTag: profiles[existingIdx].siteImageKeyTag, selectedModel: profiles[existingIdx].selectedModel }
       }
       presetIdMap.set(preset.id, id)
       continue

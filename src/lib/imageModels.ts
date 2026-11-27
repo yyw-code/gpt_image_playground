@@ -1,7 +1,7 @@
 import type { ApiProfile, TaskParams, TaskRecord } from '../types'
 import { getImageRatioSize, normalizeModelImageSize, type ImageSizeMode } from './size'
 import { IS_SITE_MODE } from './siteMode'
-import { isSiteApiProfile } from './siteProfiles'
+import { getSiteImageKeyTag, isSiteApiProfile } from './siteProfiles'
 
 export const DEFAULT_IMAGES_MODEL = 'gpt-image-2.5-sunburst'
 
@@ -119,22 +119,40 @@ export function getImageParameterMode(profile: ApiProfile): NonNullable<TaskReco
   return capabilities.nativeOutput || profile.provider === 'grok' ? 'native' : 'default'
 }
 
-/** CLI 与本站已识别模型使用目标比例；本站限制只作用于部署维护的本站连接，不扩散至外站原生通道。 */
-export function usesImageAspectRatio(profile: ApiProfile): boolean {
+/** 只有已识别密钥的本站画廊纯文生图可以使用验收通过的原生像素。 */
+export function supportsSitePixelSize(profile: ApiProfile, galleryTextToImage = false): boolean {
+  return galleryTextToImage && IS_SITE_MODE && isSiteApiProfile(profile) && profile.provider === 'openai'
+    && profile.model.trim() === 'gpt-image-2' && profile.apiMode === 'images' && !profile.codexCli && !profile.streamImages
+    && Boolean(profile.apiKey.trim() && profile.siteImageKeyTag)
+    && profile.siteImageKeyTag === getSiteImageKeyTag(profile.baseUrl, profile.apiKey)
+}
+
+/** 当前路径不能执行草稿保存的精确像素时保留旧值，并给出可操作的原因。 */
+export function getSitePixelSizeError(params: TaskParams, profile: ApiProfile, galleryTextToImage = false) {
+  if (!params.sitePixelSize || supportsSitePixelSize(profile, galleryTextToImage)) return null
+  const capabilities = getImageParameterCapabilities(profile)
+  if (!capabilities.siteRestricted && capabilities.nativeOutput && normalizeModelImageSize(params.size, capabilities.sizeMode) === params.size) return null
+  return `当前路径不支持已选尺寸 ${params.size}，请重新选择尺寸或切回图片分组的画廊文生图。`
+}
+
+/** 本站已识别模型默认使用比例；已验收的画廊文生图路径开放原生像素。 */
+export function usesImageAspectRatio(profile: ApiProfile, galleryTextToImage = false): boolean {
   if (profile.provider === 'grok' || profile.provider === 'fal') return false
-  return profile.codexCli || IS_SITE_MODE && profile.provider === 'openai' && isSiteApiProfile(profile) && getImageParameterCapabilities(profile).sizeMode !== 'auto'
+  return profile.codexCli || IS_SITE_MODE && profile.provider === 'openai' && isSiteApiProfile(profile) && getImageParameterCapabilities(profile).sizeMode !== 'auto' && !supportsSitePixelSize(profile, galleryTextToImage)
 }
 
 /** 只组装当前通道支持的字段；本站无效参数抛错，画廊和 Agent 均不得静默降级或绕过限制。 */
-export function getImageRequestParameters(params: TaskParams, profile: ApiProfile): Partial<TaskParams> {
+export function getImageRequestParameters(params: TaskParams, profile: ApiProfile, galleryTextToImage = false): Partial<TaskParams> {
   const capabilities = getImageParameterCapabilities(profile)
   if (capabilities.siteRestricted) {
     const error = Object.values(getImageOutputIssues(params, profile))[0]
     if (error) throw new Error(error)
   }
+  const sizeError = getSitePixelSizeError(params, profile, galleryTextToImage)
+  if (sizeError) throw new Error(sizeError)
   if (!capabilities.nativeOutput) return {}
   return {
-    size: normalizeModelImageSize(usesImageAspectRatio(profile) ? getImageRatioSize(params) : params.size, capabilities.sizeMode),
+    size: normalizeModelImageSize(usesImageAspectRatio(profile, galleryTextToImage) ? getImageRatioSize(params) : params.size, capabilities.sizeMode),
     quality: capabilities.qualities.includes(params.quality) ? params.quality : 'high',
     ...(capabilities.formats.includes(params.output_format) ? { output_format: params.output_format } : {}),
     ...(capabilities.moderation ? { moderation: params.moderation } : {}),

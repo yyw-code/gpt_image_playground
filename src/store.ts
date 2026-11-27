@@ -63,7 +63,7 @@ import { buildAgentApiInput, buildAgentContinuationInput } from './lib/agentInpu
 import { collectAgentRoundOutputImageSlots, extractAgentReferenceIds, getAgentCurrentReferenceId, getAgentGeneratedImageReferenceId, replaceAgentPromptImageReferencesForApi } from './lib/agentImageReferences'
 import { showBrowserNotification } from './lib/browserNotification'
 import { IMAGE_FETCH_CORS_HINT, ImageRequestOutcomeUnknownError } from './lib/imageApiShared'
-import { getImageOutputIssues, getImageParameterMode, usesImageAspectRatio } from './lib/imageModels'
+import { getImageOutputIssues, getImageParameterMode, getSitePixelSizeError, usesImageAspectRatio } from './lib/imageModels'
 import { prepareSiteImageQuota } from './lib/siteImageQuota'
 import type { ImageQueueQuota } from './lib/imageRequestQueue'
 import { getFalErrorMessage, getFalQueuedImageResult } from './lib/falAiImageApi'
@@ -1876,7 +1876,8 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
   }
 
   const batchPrompts = normalizedSettings.showBatchPrompt && normalizedSettings.batchPromptEnabled ? splitBatchPrompts(prompt) : []
-  const submissionError = getImageSubmissionError(params, requestSettings, batchPrompts.length || 1)
+  const galleryTextToImage = !inputImages.length && !maskDraft
+  const submissionError = getImageSubmissionError(params, requestSettings, batchPrompts.length || 1, galleryTextToImage)
   if (submissionError) { showToast(submissionError, 'error'); return }
   if (useStore.getState().batchProgress) {
     showToast('批量任务进行中，请等待完成或停止后再提交', 'error')
@@ -1931,7 +1932,7 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
     return
   }
 
-  const normalizedParams = normalizeParamsForSettings(params, requestSettings, { hasInputImages: orderedInputImages.length > 0 })
+  const normalizedParams = normalizeParamsForSettings(params, requestSettings, { hasInputImages: orderedInputImages.length > 0, galleryTextToImage })
   const shouldUseTransparentOutput = (normalizedParams.output_format === 'png' || normalizedParams.output_format === 'webp') && normalizedParams.transparent_output
   const taskParams = shouldUseTransparentOutput
     ? getTransparentRequestParams(normalizedParams)
@@ -2616,6 +2617,8 @@ export async function submitAgentMessage() {
 
   const activeProfile = getAgentTextApiProfile(normalizedSettings)!
   const imageProfile = getAgentImageApiProfile(normalizedSettings)!
+  const sizeError = getSitePixelSizeError(params, imageProfile)
+  if (sizeError) { showToast(sizeError, 'error'); return }
   const grokInputError = getGrokImageInputError(imageProfile, inputImages.length, Boolean(maskDraft))
   if (grokInputError) {
     showToast(grokInputError, 'error')
@@ -2784,6 +2787,8 @@ export async function regenerateAgentAssistantMessage(conversationId: string, ro
 
   const activeProfile = getAgentTextApiProfile(normalizedSettings)!
   const imageProfile = getAgentImageApiProfile(normalizedSettings)!
+  const sizeError = getSitePixelSizeError(params, imageProfile)
+  if (sizeError) { showToast(sizeError, 'error'); return }
 
   const conversation = state.agentConversations.find((item) => item.id === conversationId)
   const sourceRound = conversation?.rounds.find((item) => item.id === roundId) ?? null
@@ -4045,7 +4050,10 @@ async function executeTask(taskId: string, retryIndices?: number[]) {
       ? task.transparentPrompt
       : task.prompt
 
+    // 旧任务若保存了比例快照，重试仍按创建时的方式发送。
+    const galleryTextToImage = task.sourceMode !== 'agent' && !inputDataUrls.length && !maskDataUrl && (task.params.sitePixelSize === true || task.params.size === 'auto' && task.params.imageAspectRatio === undefined)
     const result = await callImageApi({
+      galleryTextToImage,
       settings: requestSettings,
       prompt: replaceImageMentionsForApi(requestPrompt, inputDataUrls.length),
       params: retryIndices ? { ...task.params, n: retryIndices.length } : task.params,
@@ -4199,7 +4207,7 @@ async function executeTask(taskId: string, retryIndices?: number[]) {
     const shouldStoreRevisedPrompts = taskProvider !== 'fal' && !isAsyncCustomTask
     const actualParamsByImage = mapActualParamsByImage(outputIds, actualParamsList)
     // 只清理本次实际注入的尾注，用户原文及上游其他修改必须保留。
-    const revisedPrompts = usesImageAspectRatio(activeProfile)
+    const revisedPrompts = usesImageAspectRatio(activeProfile, galleryTextToImage)
       ? result.revisedPrompts?.map((prompt) => {
           if (prompt == null) return prompt
           const withoutAspect = stripInjectedImageAspectRatioPrompt(prompt, requestPrompt, task.params.size, getRequestedImageAspectRatio(task.params))
@@ -4486,12 +4494,13 @@ export async function retryTask(task: TaskRecord, requestIndex?: number, confirm
     return
   }
   const retrySettings = createSettingsForApiProfile(settings, activeProfile)
-  const parameterError = getImageSubmissionError(source.params, retrySettings)
+  const galleryTextToImage = source.sourceMode !== 'agent' && !source.inputImageIds.length && !source.maskImageId && (source.params.sitePixelSize === true || source.params.size === 'auto' && source.params.imageAspectRatio === undefined)
+  const parameterError = getImageSubmissionError(source.params, retrySettings, 1, galleryTextToImage)
   if (parameterError) {
     useStore.getState().showToast(parameterError, 'error')
     return
   }
-  const normalizedParams = normalizeParamsForSettings(source.params, retrySettings, { hasInputImages: source.inputImageIds.length > 0 })
+  const normalizedParams = normalizeParamsForSettings(source.params, retrySettings, { hasInputImages: source.inputImageIds.length > 0, galleryTextToImage })
   const shouldUseTransparentOutput = (normalizedParams.output_format === 'png' || normalizedParams.output_format === 'webp') && normalizedParams.transparent_output
   const taskParams = shouldUseTransparentOutput
     ? getTransparentRequestParams(normalizedParams)
@@ -4650,11 +4659,12 @@ export async function submitImageRegeneration(draft: ImageRegenerationDraft): Pr
       const outputError = Object.values(getImageOutputIssues(job.params, profile))[0]
       if (outputError) throw new Error(outputError)
       const requestSettings = createSettingsForApiProfile(settings, profile)
-      const parameterError = getImageSubmissionError(job.params, requestSettings, draft.targets.length)
+      const galleryTextToImage = !job.inputImageIds.length && !job.maskImageId && job.params.imageAspectRatio === undefined
+      const parameterError = getImageSubmissionError(job.params, requestSettings, draft.targets.length, galleryTextToImage)
       if (parameterError) throw new Error(parameterError)
       const inputError = getGrokImageInputError(profile, job.inputImageIds.length, Boolean(job.maskImageId))
       if (inputError) throw new Error(inputError)
-      return { source, target, job, profile, requestSettings, scope: draft.profile?.scope ?? getTaskApiConfigScope(source) }
+      return { source, target, job, profile, requestSettings, galleryTextToImage, scope: draft.profile?.scope ?? getTaskApiConfigScope(source) }
     })
     // 所有图片在发送前检查可读性，避免半批已经计费才发现后半批参考图丢失。
     for (const entry of jobs) {
@@ -4676,7 +4686,7 @@ export async function submitImageRegeneration(draft: ImageRegenerationDraft): Pr
       const latestSource = useStore.getState().tasks.find((task) => task.id === entry.source.id)
       if (!latestSource) throw new Error('来源任务已被删除，停止提交')
       buildImageRegenerationJob(latestSource, entry.target, draft)
-      const normalizedParams = normalizeParamsForSettings(entry.job.params, entry.requestSettings, { hasInputImages: entry.job.inputImageIds.length > 0 })
+      const normalizedParams = normalizeParamsForSettings(entry.job.params, entry.requestSettings, { hasInputImages: entry.job.inputImageIds.length > 0, galleryTextToImage: entry.galleryTextToImage })
       const params = normalizedParams.transparent_output ? getTransparentRequestParams(normalizedParams) : normalizedParams
       const transparentMeta = params.transparent_output && entry.profile.transparentBackgroundMethod === 'local' ? createTransparentOutputMeta(entry.job.prompt) : null
       const createdAt = Date.now()
@@ -4743,7 +4753,7 @@ export async function reuseConfig(task: TaskRecord) {
   const reuseSettings = normalizeSettings(useStore.getState().settings)
   const paramsSettings = shouldTemporarilyReuseProfile && matchedProfile ? createSettingsForApiProfile(reuseSettings, matchedProfile) : reuseSettings
 
-  setParams(normalizeParamsForSettings(task.params, paramsSettings, { hasInputImages: task.inputImageIds.length > 0 }))
+  setParams(normalizeParamsForSettings(task.params, paramsSettings, { hasInputImages: task.inputImageIds.length > 0, galleryTextToImage: !task.inputImageIds.length && !task.maskImageId && task.params.imageAspectRatio === undefined }))
   setReusedTaskApiProfile(
     shouldTemporarilyReuseProfile && matchedProfile ? matchedProfile.id : null,
     missingReusedProfile,

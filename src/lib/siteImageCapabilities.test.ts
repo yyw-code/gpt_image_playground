@@ -3,7 +3,7 @@ import { DEFAULT_PARAMS } from '../types'
 import { createDefaultOpenAIProfile, normalizeSettings } from './apiProfiles'
 import { getImageParameterCapabilities, getImageRequestParameters, usesImageAspectRatio } from './imageModels'
 import { getImageSubmissionError, normalizeParamsForSettings } from './paramCompatibility'
-import { setSiteConnection } from './siteProfiles'
+import { getSiteImageKeyTag, setSiteConnection } from './siteProfiles'
 
 const mode = vi.hoisted(() => ({ IS_SITE_MODE: true }))
 vi.mock('./siteMode', () => mode)
@@ -12,6 +12,21 @@ const profile = createDefaultOpenAIProfile({ baseUrl: 'https://site.example/v1',
 afterEach(() => { setSiteConnection(); mode.IS_SITE_MODE = true })
 
 describe('本站参数按实际通道限制', () => {
+  it('切换配置、模型、流式或 CLI 后保留已选像素并阻止提交，切回后恢复', () => {
+    setSiteConnection(profile)
+    const selected = { ...profile, model: 'gpt-image-2', streamImages: false, apiKey: 'fixture', siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, 'fixture') }
+    const params = { ...DEFAULT_PARAMS, size: '2800x2000', sitePixelSize: true as const }
+    for (const patch of [{ apiKey: 'other' }, { siteImageKeyTag: undefined }, { model: 'gpt-image-2.5-flare' }, { apiMode: 'responses' as const }, { streamImages: true }, { codexCli: true }]) {
+      const changed = { ...selected, ...patch }
+      const settings = normalizeSettings({ profiles: [changed] })
+      expect(usesImageAspectRatio(changed, true)).toBe(true)
+      expect(getImageSubmissionError(params, settings, 1, true)).toContain(params.size)
+      expect(normalizeParamsForSettings(params, settings, { galleryTextToImage: true })).toMatchObject(params)
+    }
+    expect(usesImageAspectRatio(selected, true)).toBe(false)
+    expect(getImageSubmissionError(params, normalizeSettings({ profiles: [selected] }), 1, true)).toBeNull()
+  })
+
   it.each(['gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2.6-sunburst', 'gpt-image-2.6-flare'])('%s 的画廊及 Agent 使用比例引导，不开放精确像素及未经验证的质量', (model) => {
     setSiteConnection(profile)
     for (const apiMode of ['images', 'responses'] as const) {

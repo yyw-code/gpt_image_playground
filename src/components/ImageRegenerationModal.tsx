@@ -6,7 +6,7 @@ import { getApiProviderLabel, getTaskApiConfigScope, normalizeSettings, resolveA
 import { cacheImage, ensureImageCached } from '../lib/imageCache'
 import { hashDataUrl } from '../lib/db'
 import { getImageRegenerationTargets } from '../lib/imageRegeneration'
-import { getImageOutputIssues, getImageParameterCapabilities, usesImageAspectRatio } from '../lib/imageModels'
+import { getImageOutputIssues, getImageParameterCapabilities, usesImageAspectRatio, supportsSitePixelSize, getSitePixelSizeError } from '../lib/imageModels'
 import { getOutputImageLimitForSettings } from '../lib/paramCompatibility'
 import { getTaskPromptText } from '../lib/promptImageMentions'
 import { getRequestedImageAspectRatio } from '../lib/size'
@@ -67,7 +67,12 @@ function RegenerationEditor({ initialDraft }: { initialDraft: ImageRegenerationD
   const profile: ApiProfile | null = draft.profile ? selectedProfile ? { ...selectedProfile.profile, model: draft.profile.model } : null : sourceProfile
   const params = draft.params ?? source?.params ?? DEFAULT_PARAMS
   const capabilities = profile ? getImageParameterCapabilities(profile) : null
-  const ratioOnly = profile ? usesImageAspectRatio(profile) : false
+  const galleryTextToImage = draft.mode === 'rerun' && draft.targets.every((target) => {
+    const task = tasks.find((item) => item.id === target.taskId)
+    return task && !task.inputImageIds.length && !task.maskImageId
+  })
+  const ratioOnly = profile ? usesImageAspectRatio(profile, galleryTextToImage) : false
+  const pixelError = profile && getSitePixelSizeError(params, profile, galleryTextToImage)
   const outputIssues = profile ? Object.values(getImageOutputIssues(params, profile)) : []
   // 总数和所有来源通道共同约束数量，预览切换不能绕过另一张源图的限制。
   const countLimit = Math.min(Math.floor(10 / Math.max(1, draft.targets.length)), ...draft.targets.map((target) => {
@@ -251,6 +256,7 @@ function RegenerationEditor({ initialDraft }: { initialDraft: ImageRegenerationD
                   <p className="col-span-2 leading-5">{capabilities?.outputReason}；PNG 不支持压缩率参数。</p>
                 </div></details>
               </fieldset>
+              {pixelError && <p role="alert" className="mt-2 text-xs text-amber-600">{pixelError}</p>}
               {ratioOnly && <p className="mt-2 text-[11px] leading-5 text-gray-500">当前本站路径无法保证 1K / 2K / 4K，入口在比例弹窗内保留置灰；这不代表 GPT 模型本身不支持。</p>}
               {locked && <p className="mt-2 text-xs text-gray-500">部署预置参数已锁定。</p>}
               {profile && outputIssues.length > 0 && <div className="mt-3 text-xs text-amber-600" role="alert"><p>{outputIssues[0]}</p><button disabled={submitting || locked} className="mt-1 text-blue-500" onClick={() => updateParams({ quality: 'auto', output_format: 'png', output_compression: null, transparent_output: false, moderation: 'auto', complexity: undefined })}>恢复可用参数</button></div>}
@@ -264,6 +270,6 @@ function RegenerationEditor({ initialDraft }: { initialDraft: ImageRegenerationD
         </footer>
       </div>
     </div>
-    {showSizePicker && profile && <div className="fixed inset-0 z-[75]"><SizePickerModal currentSize={params.size} imageAspectRatio={params.imageAspectRatio} ratioOnly={ratioOnly} sizeMode={capabilities?.sizeMode} codexCli={profile.codexCli} grokModel={profile.provider === 'grok' ? profile.model : ''} grokResolution={params.resolution} grokAspectRatio={params.aspect_ratio} onGrokSelect={(patch) => { updateParams(patch); setShowSizePicker(false) }} onSelect={(size, imageAspectRatio) => { updateParams({ size, imageAspectRatio }); setShowSizePicker(false) }} onClose={() => setShowSizePicker(false)} /></div>}
+    {showSizePicker && profile && <div className="fixed inset-0 z-[75]"><SizePickerModal currentSize={params.size} imageAspectRatio={params.imageAspectRatio} ratioOnly={ratioOnly} sizeMode={capabilities?.sizeMode} codexCli={profile.codexCli} grokModel={profile.provider === 'grok' ? profile.model : ''} grokResolution={params.resolution} grokAspectRatio={params.aspect_ratio} onGrokSelect={(patch) => { updateParams({ ...patch, sitePixelSize: undefined }); setShowSizePicker(false) }} onSelect={(size, imageAspectRatio) => { updateParams({ size, imageAspectRatio, sitePixelSize: size !== 'auto' && supportsSitePixelSize(profile, galleryTextToImage) ? true : undefined }); setShowSizePicker(false) }} onClose={() => setShowSizePicker(false)} /></div>}
   </>
 }

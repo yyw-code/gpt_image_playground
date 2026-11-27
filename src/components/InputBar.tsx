@@ -5,7 +5,7 @@ import { deleteFavoriteCollection, useStore, submitTask, submitAgentMessage, sto
 import { DEFAULT_PARAMS, MAX_INPUT_IMAGES, type TaskRecord } from '../types'
 import { getActiveAgentRounds } from '../lib/agentConversationState'
 import { createDefaultOpenAIProfile, getActiveApiProfile, getAgentTextApiProfile, getAgentImageApiProfile, normalizeSettings, resolveApiProfileModel, splitModelList } from '../lib/apiProfiles'
-import { getImageParameterCapabilities, usesImageAspectRatio } from '../lib/imageModels'
+import { getImageParameterCapabilities, usesImageAspectRatio, supportsSitePixelSize } from '../lib/imageModels'
 import { MAX_GROK_INPUT_IMAGES } from '../lib/grokImage'
 import { ensureImageCached, getCachedImage } from '../lib/imageCache'
 import { splitBatchPrompts } from '../lib/batchPrompts'
@@ -542,7 +542,8 @@ export default function InputBar() {
     : isFalProvider
     ? `fal.ai 每条提示词最多生成 ${outputImageLimit} 张，实际成功张数以结果为准`
     : `${isGrokProvider ? 'Grok' : 'OpenAI'} 每条提示词目标 1～${outputImageLimit} 张，实际成功张数以结果为准`
-  const ratioOnly = usesImageAspectRatio(activeProfile)
+  const galleryTextToImage = appMode === 'gallery' && !inputImages.length && !maskDraft
+  const ratioOnly = usesImageAspectRatio(activeProfile, galleryTextToImage)
   const requestedRatio = getRequestedImageAspectRatio(params)
   const displaySize = imageCapabilities.sizeMode === 'auto' ? '接口自动'
     : ratioOnly ? requestedRatio === 'auto' ? '自动' : requestedRatio
@@ -693,14 +694,14 @@ export default function InputBar() {
   }, [agentAutoImageCount, params.n])
 
   useEffect(() => {
-    if (getImageSubmissionError(params, effectiveSettings)) return
-    const normalizedParams = normalizeParamsForSettings(params, effectiveSettings, { hasInputImages: inputImages.length > 0 })
+    if (getImageSubmissionError(params, effectiveSettings, 1, galleryTextToImage)) return
+    const normalizedParams = normalizeParamsForSettings(params, effectiveSettings, { hasInputImages: inputImages.length > 0, galleryTextToImage })
     const patch = getChangedParams(params, normalizedParams)
     if (activeProfile.provider === 'grok') delete patch.size
     if (Object.keys(patch).length) {
       setParams(patch)
     }
-  }, [inputImages.length, params, effectiveSettings, setParams])
+  }, [inputImages.length, galleryTextToImage, params, effectiveSettings, setParams])
 
   useEffect(() => () => {
     if (imageHintTimerRef.current != null) {
@@ -1690,6 +1691,7 @@ export default function InputBar() {
       params={params}
       setParams={setParams}
       activeProfile={activeProfile}
+      galleryTextToImage={galleryTextToImage}
       profileControl={appMode === 'gallery' ? <ImageProfileSelect settings={settings} activeProfile={activeProfile} temporary={isTemporarilyReusedProfile} onChange={(id) => {
         setReusedTaskApiProfile(null)
         setSettings({ activeProfileId: id })
@@ -1768,7 +1770,7 @@ export default function InputBar() {
       {showSizePicker && (
         <SizePickerModal
           currentSize={isFalTextToImage && params.size === 'auto' ? DEFAULT_FAL_IMAGE_SIZE : params.size}
-          onSelect={(size, imageAspectRatio) => setParams({ size, imageAspectRatio })}
+          onSelect={(size, imageAspectRatio) => setParams({ size, imageAspectRatio, sitePixelSize: size !== 'auto' && supportsSitePixelSize(activeProfile, galleryTextToImage) ? true : undefined })}
           ratioOnly={ratioOnly}
           imageAspectRatio={params.imageAspectRatio}
           onClose={() => setShowSizePicker(false)}
@@ -1778,7 +1780,7 @@ export default function InputBar() {
           grokModel={activeProfile.model}
           grokResolution={params.resolution}
           grokAspectRatio={params.aspect_ratio}
-          onGrokSelect={setParams}
+          onGrokSelect={(patch) => setParams({ ...patch, sitePixelSize: undefined })}
           onOpenSettings={() => {
             setShowSizePicker(false)
             setShowSettings(true, appMode === 'agent' ? 'agent' : 'api')

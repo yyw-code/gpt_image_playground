@@ -599,7 +599,7 @@ function forwardRequestAbort(controller: AbortController, signal?: AbortSignal) 
 /** 获得槽位后提交 Images 请求；转发主动停止，仅为本站 Agent 批次识别用户并发拒绝。 */
 async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile): Promise<CallApiResult> {
   const { prompt: originalPrompt, params, inputImageDataUrls } = opts
-  const aspectPrompt = usesImageAspectRatio(profile)
+  const aspectPrompt = usesImageAspectRatio(profile, opts.galleryTextToImage)
     ? appendImageAspectRatioPrompt(originalPrompt, params.size, getRequestedImageAspectRatio(params))
     : originalPrompt
   const prompt = profile.codexCli && !opts.settings.allowPromptRewrite
@@ -681,7 +681,7 @@ async function callImagesApiImmediate(opts: CallApiOptions, profile: ApiProfile)
       const body: Record<string, unknown> = {
         model: profile.model,
         prompt,
-        ...getImageRequestParameters(params, profile),
+        ...getImageRequestParameters(params, profile, opts.galleryTextToImage),
       }
 
       if (opts.nativeTransparentBackground) {

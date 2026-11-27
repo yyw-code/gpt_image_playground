@@ -44,7 +44,7 @@ export default function AgentProfileEditor({ draft, role, onChange, onCommit, on
 
   /** 只更新 Agent 池中的指定配置；失焦时持久化，编辑期间保留原始输入。 */
   const patchProfile = (patch: Partial<ApiProfile>, commit = false) => {
-    if (!profile || locked && (Object.keys(patch).length !== 1 || patch.apiKey === undefined)) return
+    if (!profile || locked && (patch.apiKey === undefined || Object.keys(patch).some((field) => field !== 'apiKey' && field !== 'siteImageKeyTag'))) return
     const next = { ...draft, agentProfiles: draft.agentProfiles.map((item) => item.id === profile.id ? { ...item, ...patch } : item) }
     if (commit) onCommit(next)
     else onChange(next)
@@ -163,7 +163,7 @@ export default function AgentProfileEditor({ draft, role, onChange, onCommit, on
           <button type="button" onClick={() => setShowKey(!showKey)} className="shrink-0 text-xs">{showKey ? '隐藏' : '显示'}</button>
         </div>
       </label>
-      <SiteKeyPicker key={profile.id} profile={profile} requireImageGeneration={nativeTool} onSelect={(apiKey) => patchProfile({ apiKey }, true)} />
+      <SiteKeyPicker key={profile.id} profile={profile} requireImageGeneration={nativeTool} onSelect={(apiKey, siteImageKeyTag) => patchProfile({ apiKey, siteImageKeyTag }, true)} />
       {role === 'image' && profile.provider === 'openai' && <label className="block space-y-1 text-xs text-gray-500">生图方式<Select value={profile.apiMode} disabled={locked} options={[{ label: '直接生图（Images）', value: 'images' }, { label: '文本模型调用生图工具（Responses）', value: 'responses' }]} onChange={(value) => patchProfile({ apiMode: value as ApiProfile['apiMode'] }, true)} className={FIELD_CLASS} /></label>}
       <ApiModelFields
         profile={profile}

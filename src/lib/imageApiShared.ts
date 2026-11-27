@@ -18,6 +18,8 @@ export interface CallApiOptions {
   settings: AppSettings
   prompt: string
   params: TaskParams
+  /** 仅画廊来源可以申请已验收的原生像素。 */
+  galleryTextToImage?: boolean
   nativeTransparentBackground?: boolean
   /** 本站 Agent 批量工具的单图任务，加入对应的并发与退避调度。 */
   agentBatch?: boolean

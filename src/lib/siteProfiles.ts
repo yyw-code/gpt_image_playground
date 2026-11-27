@@ -29,6 +29,16 @@ export function setSiteConnection(profile?: ApiProfile) {
     : { ...defaultConnection, baseUrl: connectionUrl(defaultConnection.baseUrl) }
 }
 
+/** 生成本地匹配标记，将验收记录绑定到连接和当前 Key，无需再保存一份明文。 */
+export function getSiteImageKeyTag(baseUrl: string, apiKey: string): string {
+  // FNV-1a 只用于区分本地配置，服务端独立验证密钥权限。
+  let hash = 0xcbf29ce484222325n
+  for (const char of `${baseUrl.trim()}\n${apiKey.trim()}`) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(char.codePointAt(0)!)) * 0x100000001b3n)
+  }
+  return hash.toString(16)
+}
+
 /** 返回部署维护的连接副本，供配置创建和只读地址展示使用。 */
 export function getSiteConnection() {
   return { ...connection, baseUrl: connectionUrl(connection.baseUrl) }

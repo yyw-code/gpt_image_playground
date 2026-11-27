@@ -493,15 +493,17 @@ export default function SettingsPage() {
       profiles: draft.profiles.map((profile) => profile.id === activeProfile.id ? { ...profile, ...patch } : profile),
     })
 
+  /** 更新画廊配置草稿；锁定预置仅允许填写密钥及本次选择的分组标记。 */
   const updateActiveProfile = (patch: Partial<ApiProfile>, commit = false) => {
-    if (activeProfileLocked && (Object.keys(patch).length !== 1 || patch.apiKey === undefined)) return
+    if (activeProfileLocked && (patch.apiKey === undefined || Object.keys(patch).some((field) => field !== 'apiKey' && field !== 'siteImageKeyTag'))) return
     const nextDraft = getDraftWithActiveProfilePatch(patch)
     setDraft(nextDraft)
     if (commit) commitSettings(nextDraft)
   }
 
+  /** 保存单项配置或同一把密钥的完整选择结果。 */
   const commitActiveProfilePatch = (patch: Partial<ApiProfile>) => {
-    if (activeProfileLocked && (Object.keys(patch).length !== 1 || patch.apiKey === undefined)) return
+    if (activeProfileLocked && (patch.apiKey === undefined || Object.keys(patch).some((field) => field !== 'apiKey' && field !== 'siteImageKeyTag'))) return
     const nextDraft = getDraftWithActiveProfilePatch(patch)
     commitSettings(nextDraft)
   }
@@ -1442,7 +1444,7 @@ export default function SettingsPage() {
                 <div data-selectable-text className="mt-1.5 text-xs text-gray-500 dark:text-gray-500">
                   {IS_SITE_MODE ? '可从主站获取本人密钥并按名称选择，也可手动填写。' : <>支持通过链接参数导入：<code className="bg-gray-100 dark:bg-white/[0.06] px-1 py-0.5 rounded">?apiKey=</code></>}
                 </div>
-                <SiteKeyPicker key={activeProfile.id} profile={activeProfile} onSelect={(apiKey) => commitActiveProfilePatch({ apiKey })} />
+                <SiteKeyPicker key={activeProfile.id} profile={activeProfile} onSelect={(apiKey, siteImageKeyTag) => commitActiveProfilePatch({ apiKey, siteImageKeyTag })} />
               </div>
 
               {/* 路径必须显式选择；旧配置保留原协议，锁定预置仍只读。 */}

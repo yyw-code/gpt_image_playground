@@ -1,11 +1,12 @@
 import type { ApiProfile } from '../types'
-import { getSiteConnection, getSiteProfileError } from './siteProfiles'
+import { getSiteConnection, getSiteImageKeyTag, getSiteProfileError } from './siteProfiles'
 import { IS_SITE_MODE } from './siteMode'
 
 export interface SiteKey {
   id: number
   name: string
   key: string
+  siteImageKeyTag?: string
   groupName: string
   platform: string
   /** 旧版主站可能省略分组生图权限，此时沿用原有的平台判断。 */
@@ -110,6 +111,7 @@ export async function fetchSiteKeys(profile: ApiProfile, page = 1, signal?: Abor
     if (!Array.isArray(data.items) || typeof data.pages !== 'number' || !Number.isSafeInteger(data.pages) || data.pages < 0) {
       throw new Error('个人密钥列表格式异常，请在主站查看密钥')
     }
+    const verifiedSite = getSiteConnection().baseUrl.replace(/\/$/, '') === 'https://northbytehub.52ym.xyz/v1'
     const items: SiteKey[] = data.items.map((value: unknown) => {
       if (!value || typeof value !== 'object') throw new Error('个人密钥列表格式异常')
       const item = value as Record<string, unknown>
@@ -123,6 +125,10 @@ export async function fetchSiteKeys(profile: ApiProfile, page = 1, signal?: Abor
       const group = item.group && typeof item.group === 'object' ? item.group as Record<string, unknown> : null
       return {
         id: item.id, name: item.name.trim() || '未命名密钥', key: item.key.trim(), status: item.status,
+        // 分组 ID 属于指定部署；改名不影响能力，同名分组及缺失/矛盾字段不能启用。
+        siteImageKeyTag: verifiedSite
+          && item.group_id === 19 && group?.id === 19 && group.platform === 'openai' && group.allow_image_generation === true
+          ? getSiteImageKeyTag(profile.baseUrl, item.key) : undefined,
         groupName: typeof group?.name === 'string' ? group.name : '未绑定分组',
         platform: typeof group?.platform === 'string' ? group.platform : '',
         allowImageGeneration: typeof group?.allow_image_generation === 'boolean' ? group.allow_image_generation : undefined,

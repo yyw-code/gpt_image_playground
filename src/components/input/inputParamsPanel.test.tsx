@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS } from '../../types'
 import { createDefaultOpenAIProfile } from '../../lib/apiProfiles'
 import InputParamsPanel from './inputParamsPanel'
-import { setSiteConnection } from '../../lib/siteProfiles'
+import { getSiteImageKeyTag, setSiteConnection } from '../../lib/siteProfiles'
 
 const mode = vi.hoisted(() => ({ IS_SITE_MODE: true }))
 vi.mock('../../lib/siteMode', () => mode)
@@ -65,6 +65,19 @@ describe('参数能力展示', () => {
       expect(container.textContent).toContain('偏差超过 1%')
       expect(container.textContent).not.toContain('不自动向提示词追加比例')
       expect([...container.querySelectorAll('button')].some((button) => button.textContent === '比例auto')).toBe(true)
+    }
+  })
+
+  it('图片组进入纯文生图时打开尺寸入口，加参考图后保留原像素并给出修正提示', () => {
+    const value = props('openai')
+    value.activeProfile = { ...value.activeProfile, baseUrl: 'https://site.example/v1', model: 'gpt-image-2', apiKey: 'fixture', streamImages: false }
+    value.activeProfile.siteImageKeyTag = getSiteImageKeyTag(value.activeProfile.baseUrl, value.activeProfile.apiKey)
+    setSiteConnection(value.activeProfile)
+    value.params = { ...DEFAULT_PARAMS, size: '2800x2000', sitePixelSize: true }
+    for (const galleryTextToImage of [true, false, true]) {
+      const page = markup({ ...value, galleryTextToImage })
+      expect(page.textContent?.includes('原生模式通过接口参数发送尺寸')).toBe(galleryTextToImage)
+      expect(page.textContent?.includes('当前路径不支持已选尺寸 2800x2000')).toBe(!galleryTextToImage)
     }
   })
 

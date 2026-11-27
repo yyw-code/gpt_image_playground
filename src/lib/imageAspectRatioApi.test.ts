@@ -4,7 +4,7 @@ import type { TaskParams } from '../types'
 import { createDefaultOpenAIProfile, normalizeSettings } from './apiProfiles'
 import { callImageApi } from './api'
 import { callAgentResponsesApi, callBatchImageSingle } from './agentApi'
-import { setSiteConnection } from './siteProfiles'
+import { getSiteImageKeyTag, setSiteConnection } from './siteProfiles'
 import { PROMPT_REWRITE_GUARD_PREFIX } from './imageApiShared'
 
 const mocks = vi.hoisted(() => ({ siteMode: { IS_SITE_MODE: true } }))
@@ -17,6 +17,20 @@ const composition = 'Composition: 21:9 aspect ratio, landscape canvas.'
 const referenceImage = 'data:image/png;base64,aW1hZ2U='
 
 describe('站点目标比例发送', () => {
+  it.each(['1024x1024', '2560x1440', '3840x2160', '2800x2000'])('%s 在已确认的纯文生图路径原样发送，保留提示词', async (size) => {
+    const fetchMock = mockImageResponse()
+    const selected = { ...profile, model: 'gpt-image-2', streamImages: false, siteImageKeyTag: getSiteImageKeyTag(profile.baseUrl, profile.apiKey) }
+    const settings = normalizeSettings({ profiles: [selected], activeProfileId: selected.id })
+    const opts = { settings, params: { ...DEFAULT_PARAMS, n: 1, size, sitePixelSize: true as const }, prompt, inputImageDataUrls: [], galleryTextToImage: true }
+    await callImageApi(opts)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ size, prompt, quality: 'auto' })
+    for (const patch of [{ inputImageDataUrls: [referenceImage] }, { galleryTextToImage: false }, { maskDataUrl: referenceImage }]) {
+      await expect(callImageApi({ ...opts, ...patch })).rejects.toThrow('不支持已选尺寸')
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it.each([false, true])('CLI=%s 时普通生成及参考图都发送明确的目标画布比例', async (codexCli) => {
     const fetchMock = mockImageResponse()
     const settings = normalizeSettings({ profiles: [{ ...profile, codexCli }], activeProfileId: profile.id, allowPromptRewrite: true })

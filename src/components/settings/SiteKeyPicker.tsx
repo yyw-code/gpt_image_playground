@@ -6,7 +6,7 @@ import { IS_SITE_MODE } from '../../lib/siteMode'
 interface SiteKeyPickerProps {
   profile: ApiProfile
   requireImageGeneration?: boolean
-  onSelect: (apiKey: string) => void
+  onSelect: (apiKey: string, siteImageKeyTag?: string) => void
 }
 
 /** 读取同源主站的本人密钥，按配置用途筛选；候选仅驻留内存，账号或连接变化时丢弃。 */
@@ -18,6 +18,8 @@ export default function SiteKeyPicker({ profile, requireImageGeneration = true, 
   const [open, setOpen] = useState(false)
   const request = useRef<AbortController | null>(null)
   const connection = useMemo(() => ({}), [profile.id, profile.provider, profile.baseUrl, profile.apiProxy, session])
+  const latestSelection = useRef({ profile, onSelect })
+  latestSelection.current = { profile, onSelect }
   const current = result?.connection === connection && result.token === readSiteSessionToken() ? result.data : null
   const availableKeys = current?.items.filter((item) => !getSiteKeyUnavailableReason(item, profile.provider, requireImageGeneration)) ?? []
   const selected = availableKeys.find((item) => item.key === profile.apiKey.trim())
@@ -57,7 +59,15 @@ export default function SiteKeyPicker({ profile, requireImageGeneration = true, 
     setOpen(true)
     try {
       const data = await fetchSiteKeys(profile, page, controller.signal)
-      if (!controller.signal.aborted && request.current === controller && token === readSiteSessionToken()) setResult({ connection, token, data })
+      if (!controller.signal.aborted && request.current === controller && token === readSiteSessionToken()) {
+        setResult({ connection, token, data })
+        const latest = latestSelection.current
+        const saved = data.items.find((item) => item.key === latest.profile.apiKey.trim())
+        if (saved && latest.profile.id === profile.id && latest.profile.baseUrl === profile.baseUrl && latest.profile.provider === profile.provider) {
+          const tag = getSiteKeyUnavailableReason(saved, profile.provider, requireImageGeneration) ? undefined : saved.siteImageKeyTag
+          if (tag !== latest.profile.siteImageKeyTag) latest.onSelect(saved.key, tag)
+        }
+      }
     } catch (error) {
       if (!controller.signal.aborted && request.current === controller) {
         setResult(null)
@@ -78,7 +88,7 @@ export default function SiteKeyPicker({ profile, requireImageGeneration = true, 
     }
     const reason = getSiteKeyUnavailableReason(item, profile.provider, requireImageGeneration)
     if (reason) { setError(reason); return }
-    onSelect(item.key)
+    onSelect(item.key, item.siteImageKeyTag)
     setOpen(false)
   }
 
